@@ -165,22 +165,6 @@ const (
 
 	// GetBucketVersioningAction - GetBucketVersioning REST API action
 	GetBucketVersioningAction = "s3:GetBucketVersioning"
-	// GetReplicationConfigurationAction  - GetReplicationConfiguration REST API action
-	GetReplicationConfigurationAction = "s3:GetReplicationConfiguration"
-	// PutReplicationConfigurationAction  - PutReplicationConfiguration REST API action
-	PutReplicationConfigurationAction = "s3:PutReplicationConfiguration"
-
-	// ReplicateObjectAction  - ReplicateObject REST API action
-	ReplicateObjectAction = "s3:ReplicateObject"
-
-	// ReplicateDeleteAction  - ReplicateDelete REST API action
-	ReplicateDeleteAction = "s3:ReplicateDelete"
-
-	// ReplicateTagsAction  - ReplicateTags REST API action
-	ReplicateTagsAction = "s3:ReplicateTags"
-
-	// GetObjectVersionForReplicationAction  - GetObjectVersionForReplication REST API action
-	GetObjectVersionForReplicationAction = "s3:GetObjectVersionForReplication"
 
 	// AllActions - all API actions
 	AllActions = "s3:*"
@@ -233,40 +217,30 @@ var supportedActions = map[Action]struct{}{
 	GetBucketEncryptionAction:              {},
 	PutBucketVersioningAction:              {},
 	GetBucketVersioningAction:              {},
-	GetReplicationConfigurationAction:      {},
-	PutReplicationConfigurationAction:      {},
-	ReplicateObjectAction:                  {},
-	ReplicateDeleteAction:                  {},
-	ReplicateTagsAction:                    {},
-	GetObjectVersionForReplicationAction:   {},
 	AllActions:                             {},
 }
 
 // List of all supported object actions.
 var supportedObjectActions = map[Action]struct{}{
-	AllActions:                           {},
-	AbortMultipartUploadAction:           {},
-	DeleteObjectAction:                   {},
-	GetObjectAction:                      {},
-	ListMultipartUploadPartsAction:       {},
-	PutObjectAction:                      {},
-	BypassGovernanceRetentionAction:      {},
-	PutObjectRetentionAction:             {},
-	GetObjectRetentionAction:             {},
-	PutObjectLegalHoldAction:             {},
-	GetObjectLegalHoldAction:             {},
-	GetObjectTaggingAction:               {},
-	PutObjectTaggingAction:               {},
-	DeleteObjectTaggingAction:            {},
-	GetObjectVersionAction:               {},
-	GetObjectVersionTaggingAction:        {},
-	DeleteObjectVersionAction:            {},
-	DeleteObjectVersionTaggingAction:     {},
-	PutObjectVersionTaggingAction:        {},
-	ReplicateObjectAction:                {},
-	ReplicateDeleteAction:                {},
-	ReplicateTagsAction:                  {},
-	GetObjectVersionForReplicationAction: {},
+	AllActions:                       {},
+	AbortMultipartUploadAction:       {},
+	DeleteObjectAction:               {},
+	GetObjectAction:                  {},
+	ListMultipartUploadPartsAction:   {},
+	PutObjectAction:                  {},
+	BypassGovernanceRetentionAction:  {},
+	PutObjectRetentionAction:         {},
+	GetObjectRetentionAction:         {},
+	PutObjectLegalHoldAction:         {},
+	GetObjectLegalHoldAction:         {},
+	GetObjectTaggingAction:           {},
+	PutObjectTaggingAction:           {},
+	DeleteObjectTaggingAction:        {},
+	GetObjectVersionAction:           {},
+	GetObjectVersionTaggingAction:    {},
+	DeleteObjectVersionAction:        {},
+	DeleteObjectVersionTaggingAction: {},
+	PutObjectVersionTaggingAction:    {},
 }
 
 // isObjectAction - returns whether action is object type or not.
@@ -417,22 +391,6 @@ var iamActionConditionKeyMap = actionConditionKeyMap{
 			condition.S3VersionID,
 		}, condition.CommonKeys...)...),
 	DeleteObjectVersionTaggingAction: condition.NewKeySet(
-		append([]condition.Key{
-			condition.S3VersionID,
-		}, condition.CommonKeys...)...),
-	ReplicateObjectAction: condition.NewKeySet(
-		append([]condition.Key{
-			condition.S3VersionID,
-		}, condition.CommonKeys...)...),
-	ReplicateDeleteAction: condition.NewKeySet(
-		append([]condition.Key{
-			condition.S3VersionID,
-		}, condition.CommonKeys...)...),
-	ReplicateTagsAction: condition.NewKeySet(
-		append([]condition.Key{
-			condition.S3VersionID,
-		}, condition.CommonKeys...)...),
-	GetObjectVersionForReplicationAction: condition.NewKeySet(
 		append([]condition.Key{
 			condition.S3VersionID,
 		}, condition.CommonKeys...)...),

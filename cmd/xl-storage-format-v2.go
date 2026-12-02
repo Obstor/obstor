@@ -20,7 +20,6 @@ package cmd
 import (
 	"bytes"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -136,8 +135,7 @@ type ErasureAlgo uint8
 const (
 	invalidErasureAlgo ErasureAlgo = 0
 	ReedSolomon        ErasureAlgo = 1
-	BlockReplication   ErasureAlgo = 2
-	lastErasureAlgo    ErasureAlgo = 3
+	lastErasureAlgo    ErasureAlgo = 2
 )
 
 func (e ErasureAlgo) valid() bool {
@@ -148,20 +146,8 @@ func (e ErasureAlgo) String() string {
 	switch e {
 	case ReedSolomon:
 		return "reedsolomon"
-	case BlockReplication:
-		return "block-replication"
 	}
 	return ""
-}
-
-// erasureAlgoFromString converts algorithm strings to ErasureAlgo.
-func erasureAlgoFromString(s string) ErasureAlgo {
-	switch s {
-	case BlockReplication.String():
-		return BlockReplication
-	default:
-		return ReedSolomon
-	}
 }
 
 // ChecksumAlgo defines common type of different checksum algorithms
@@ -811,7 +797,7 @@ func (z *xlMetaV2) AddVersion(fi FileInfo) error {
 			DataDir:            dd,
 			Size:               fi.Size,
 			ModTime:            fi.ModTime.UnixNano(),
-			ErasureAlgorithm:   erasureAlgoFromString(fi.Erasure.Algorithm),
+			ErasureAlgorithm:   ReedSolomon,
 			ErasureM:           fi.Erasure.DataBlocks,
 			ErasureN:           fi.Erasure.ParityBlocks,
 			ErasureBlockSize:   fi.Erasure.BlockSize,
@@ -847,19 +833,12 @@ func (z *xlMetaV2) AddVersion(fi FileInfo) error {
 			}
 		}
 
-		// Store block replication refs in MetaSys as JSON.
-		if len(fi.Blocks) > 0 {
-			if ventry.ObjectV2.MetaSys == nil {
-				ventry.ObjectV2.MetaSys = make(map[string][]byte)
-			}
-			if blocksJSON, jerr := json.Marshal(fi.Blocks); jerr == nil {
-				ventry.ObjectV2.MetaSys["x-obstor-blocks"] = blocksJSON
-			}
-		}
-
 		// If asked to save data.
 		if len(fi.Data) > 0 || fi.Size == 0 {
 			z.data.replace(fi.VersionID, fi.Data)
+		} else {
+			// Clear stale inline data when writing a version with part files.
+			z.data.remove(fi.VersionID)
 		}
 	}
 
@@ -919,14 +898,6 @@ func (j xlMetaV2DeleteMarker) ToFileInfo(volume, path string) (FileInfo, error) 
 		VersionID: versionID,
 		Deleted:   true,
 	}
-	for k, v := range j.MetaSys {
-		switch {
-		case equals(k, xhttp.AmzBucketReplicationStatus):
-			fi.DeleteMarkerReplicationStatus = string(v)
-		case equals(k, VersionPurgeStatusKey):
-			fi.VersionPurgeStatus = VersionPurgeStatusType(string(v))
-		}
-	}
 	return fi, nil
 }
 
@@ -975,8 +946,6 @@ func (j xlMetaV2Object) ToFileInfo(volume, path string) (FileInfo, error) {
 		switch {
 		case equals(k, ReservedMetadataPrefixLower+"transition-status"):
 			fi.TransitionStatus = string(v)
-		case equals(k, VersionPurgeStatusKey):
-			fi.VersionPurgeStatus = VersionPurgeStatusType(string(v))
 		case strings.HasPrefix(strings.ToLower(k), ReservedMetadataPrefixLower):
 			fi.Metadata[k] = string(v)
 		}
@@ -991,14 +960,6 @@ func (j xlMetaV2Object) ToFileInfo(volume, path string) (FileInfo, error) {
 		fi.Erasure.Distribution[i] = int(j.ErasureDist[i])
 	}
 	fi.DataDir = uuid.UUID(j.DataDir).String()
-
-	// Restore block replication refs from MetaSys.
-	if blocksJSON, ok := j.MetaSys["x-obstor-blocks"]; ok && len(blocksJSON) > 0 {
-		var blocks []BlockRef
-		if jerr := json.Unmarshal(blocksJSON, &blocks); jerr == nil {
-			fi.Blocks = blocks
-		}
-	}
 
 	return fi, nil
 }
@@ -1080,30 +1041,6 @@ func (z *xlMetaV2) DeleteVersion(fi FileInfo) (string, bool, error) {
 			return "", false, errors.New("internal error: invalid version entry generated")
 		}
 	}
-	updateVersion := false
-	if fi.VersionPurgeStatus.Empty() && (fi.DeleteMarkerReplicationStatus == "REPLICA" || fi.DeleteMarkerReplicationStatus == "") {
-		updateVersion = fi.MarkDeleted
-	} else {
-		// for replication scenario
-		if fi.Deleted && fi.VersionPurgeStatus != Complete {
-			if !fi.VersionPurgeStatus.Empty() || fi.DeleteMarkerReplicationStatus != "" {
-				updateVersion = true
-			}
-		}
-		// Object or delete-marker versioned delete is not complete
-		if !fi.VersionPurgeStatus.Empty() && fi.VersionPurgeStatus != Complete {
-			updateVersion = true
-		}
-	}
-	if fi.Deleted {
-		if fi.DeleteMarkerReplicationStatus != "" {
-			ventry.DeleteMarker.MetaSys[xhttp.AmzBucketReplicationStatus] = []byte(fi.DeleteMarkerReplicationStatus)
-		}
-		if !fi.VersionPurgeStatus.Empty() {
-			ventry.DeleteMarker.MetaSys[VersionPurgeStatusKey] = []byte(fi.VersionPurgeStatus)
-		}
-	}
-
 	for i, version := range z.Versions {
 		if !version.Valid() {
 			return "", false, errFileCorrupt
@@ -1124,29 +1061,10 @@ func (z *xlMetaV2) DeleteVersion(fi FileInfo) (string, bool, error) {
 			}
 		case DeleteType:
 			if version.DeleteMarker.VersionID == uv {
-				if updateVersion {
-					if len(z.Versions[i].DeleteMarker.MetaSys) == 0 {
-						z.Versions[i].DeleteMarker.MetaSys = make(map[string][]byte)
-					}
-					delete(z.Versions[i].DeleteMarker.MetaSys, xhttp.AmzBucketReplicationStatus)
-					delete(z.Versions[i].DeleteMarker.MetaSys, VersionPurgeStatusKey)
-					if fi.DeleteMarkerReplicationStatus != "" {
-						z.Versions[i].DeleteMarker.MetaSys[xhttp.AmzBucketReplicationStatus] = []byte(fi.DeleteMarkerReplicationStatus)
-					}
-					if !fi.VersionPurgeStatus.Empty() {
-						z.Versions[i].DeleteMarker.MetaSys[VersionPurgeStatusKey] = []byte(fi.VersionPurgeStatus)
-					}
-				} else {
-					z.Versions = append(z.Versions[:i], z.Versions[i+1:]...)
-					if fi.MarkDeleted && (fi.VersionPurgeStatus.Empty() || (fi.VersionPurgeStatus != Complete)) {
-						z.Versions = append(z.Versions, ventry)
-					}
+				z.Versions = append(z.Versions[:i], z.Versions[i+1:]...)
+				if fi.Deleted {
+					z.Versions = append(z.Versions, ventry)
 				}
-				return "", len(z.Versions) == 0, nil
-			}
-		case ObjectType:
-			if version.ObjectV2.VersionID == uv && updateVersion {
-				z.Versions[i].ObjectV2.MetaSys[VersionPurgeStatusKey] = []byte(fi.VersionPurgeStatus)
 				return "", len(z.Versions) == 0, nil
 			}
 		}
@@ -1203,8 +1121,6 @@ func (z xlMetaV2) TotalSize() int64 {
 
 // ListVersions lists current versions, and current deleted
 // versions returns error for unexpected entries.
-// showPendingDeletes is set to true if ListVersions needs to list objects marked deleted
-// but waiting to be replicated
 func (z xlMetaV2) ListVersions(volume, path string) ([]FileInfo, time.Time, error) {
 	versions := make([]FileInfo, 0, len(z.Versions))
 	var err error

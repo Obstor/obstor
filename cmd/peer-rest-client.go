@@ -27,7 +27,6 @@ import (
 	"math"
 	"net/url"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,7 +35,6 @@ import (
 	xhttp "github.com/obstor/obstor/cmd/http"
 	"github.com/obstor/obstor/cmd/logger"
 	"github.com/obstor/obstor/cmd/rest"
-	"github.com/obstor/obstor/pkg/bandwidth"
 	"github.com/obstor/obstor/pkg/event"
 	"github.com/obstor/obstor/pkg/madmin"
 	xnet "github.com/obstor/obstor/pkg/net"
@@ -448,20 +446,6 @@ func (client *peerRESTClient) DownloadProfileData() (data map[string][]byte, err
 	defer xhttp.DrainBody(respBody)
 	err = gob.NewDecoder(respBody).Decode(&data)
 	return data, err
-}
-
-// GetBucketStats - load bucket statistics
-func (client *peerRESTClient) GetBucketStats(bucket string) (BucketStats, error) {
-	values := make(url.Values)
-	values.Set(peerRESTBucket, bucket)
-	respBody, err := client.call(peerRESTMethodGetBucketStats, values, nil, -1)
-	if err != nil {
-		return BucketStats{}, err
-	}
-
-	var bs BucketStats
-	defer xhttp.DrainBody(respBody)
-	return bs, msgp.Decode(respBody, &bs)
 }
 
 // LoadBucketMetadata - load bucket metadata
@@ -925,22 +909,6 @@ func newPeerRESTClient(peer *xnet.Host) *peerRESTClient {
 	}
 
 	return &peerRESTClient{host: peer, restClient: restClient}
-}
-
-// MonitorBandwidth - send http trace request to peer nodes
-func (client *peerRESTClient) MonitorBandwidth(ctx context.Context, buckets []string) (*bandwidth.Report, error) {
-	values := make(url.Values)
-	values.Set(peerRESTBuckets, strings.Join(buckets, ","))
-	respBody, err := client.callWithContext(ctx, peerRESTMethodGetBandwidth, values, nil, -1)
-	if err != nil {
-		return nil, err
-	}
-	defer xhttp.DrainBody(respBody)
-
-	dec := gob.NewDecoder(respBody)
-	var bandwidthReport bandwidth.Report
-	err = dec.Decode(&bandwidthReport)
-	return &bandwidthReport, err
 }
 
 func (client *peerRESTClient) GetPeerMetrics(ctx context.Context) (<-chan Metric, error) {

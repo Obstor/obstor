@@ -32,6 +32,8 @@ import (
 	xhttp "github.com/obstor/obstor/cmd/http"
 	"github.com/obstor/obstor/cmd/logger"
 	"github.com/obstor/obstor/cmd/rest"
+	"github.com/obstor/obstor/pkg/env"
+	"github.com/obstor/obstor/pkg/placement"
 )
 
 const (
@@ -54,6 +56,8 @@ type ServerSystemConfig struct {
 	ObstorPlatform  string
 	ObstorRuntime   string
 	ObstorEndpoints EndpointServerPools
+	Replication     string
+	Regions         string
 }
 
 // Diff - returns error on first difference found in two configs.
@@ -61,6 +65,12 @@ func (s1 ServerSystemConfig) Diff(s2 ServerSystemConfig) error {
 	if s1.ObstorPlatform != s2.ObstorPlatform {
 		return fmt.Errorf("expected platform '%s', found to be running '%s'",
 			s1.ObstorPlatform, s2.ObstorPlatform)
+	}
+	if s1.Replication != s2.Replication {
+		return fmt.Errorf("expected %s '%s', found '%s'", placement.EnvReplication, s1.Replication, s2.Replication)
+	}
+	if s1.Regions != s2.Regions {
+		return fmt.Errorf("expected %s '%s', found '%s'", placement.EnvRegions, s1.Regions, s2.Regions)
 	}
 	if s1.ObstorEndpoints.NEndpoints() != s2.ObstorEndpoints.NEndpoints() {
 		return fmt.Errorf("expected number of endpoints %d, seen %d", s1.ObstorEndpoints.NEndpoints(),
@@ -91,6 +101,8 @@ func getServerSystemCfg() ServerSystemConfig {
 	return ServerSystemConfig{
 		ObstorPlatform:  fmt.Sprintf("OS: %s | Arch: %s", runtime.GOOS, runtime.GOARCH),
 		ObstorEndpoints: globalEndpoints,
+		Replication:     globalReplicationPolicy.String(),
+		Regions:         env.Get(placement.EnvRegions, ""),
 	}
 }
 

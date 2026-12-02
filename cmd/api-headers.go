@@ -181,10 +181,6 @@ func setObjectHeaders(w http.ResponseWriter, objInfo ObjectInfo, rs *HTTPRangeSp
 		w.Header()[xhttp.AmzVersionID] = []string{objInfo.VersionID}
 	}
 
-	if objInfo.ReplicationStatus.String() != "" {
-		w.Header()[xhttp.AmzBucketReplicationStatus] = []string{objInfo.ReplicationStatus.String()}
-	}
-
 	if lc, err := globalLifecycleSys.Get(objInfo.Bucket); err == nil {
 		if opts.VersionID == "" {
 			if ruleID, expiryTime := lc.PredictExpiryTime(lifecycle.ObjectOpts{

@@ -468,3 +468,42 @@ func TestHealEmptyDirectoryErasure(t *testing.T) {
 		}
 	}
 }
+
+// Healing preserves inline shards so metadata can reach read quorum.
+func TestHealKeepsInlineShardsInline(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	obj, disks, err := prepareErasure16(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer obj.Shutdown(context.Background())
+	defer removeRoots(disks)
+
+	if err = obj.MakeBucketWithLocation(ctx, "bucket", BucketOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	// Use an object above smallFileThreshold with shards below it.
+	data := bytes.Repeat([]byte("i"), 200000)
+	if _, err = obj.PutObject(ctx, "bucket", "obj", mustGetPutObjReader(t, bytes.NewReader(data), int64(len(data)), "", ""), ObjectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	meta := func(d string) int64 {
+		st, err := os.Stat(path.Join(d, "bucket", "obj", xlStorageFormatFile))
+		if err != nil {
+			return -1
+		}
+		return st.Size()
+	}
+	want := meta(disks[1])
+	if err = os.RemoveAll(path.Join(disks[0], "bucket", "obj")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = obj.HealObject(ctx, "bucket", "obj", "", madmin.HealOpts{ScanMode: madmin.HealNormalScan}); err != nil {
+		t.Fatal(err)
+	}
+	if got := meta(disks[0]); got < want-64 || got > want+64 {
+		t.Fatalf("healed xl.meta is %d bytes, healthy ones are %d: shard not inline", got, want)
+	}
+}

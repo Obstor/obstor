@@ -36,7 +36,6 @@ import (
 	"github.com/obstor/obstor/cmd/logger"
 	"github.com/obstor/obstor/cmd/logger/message/audit"
 	"github.com/obstor/obstor/pkg/bucket/lifecycle"
-	"github.com/obstor/obstor/pkg/bucket/replication"
 	"github.com/obstor/obstor/pkg/color"
 	"github.com/obstor/obstor/pkg/console"
 	"github.com/obstor/obstor/pkg/event"
@@ -843,13 +842,7 @@ type scannerItem struct {
 }
 
 type sizeSummary struct {
-	totalSize      int64
-	replicatedSize int64
-	pendingSize    int64
-	failedSize     int64
-	replicaSize    int64
-	pendingCount   uint64
-	failedCount    uint64
+	totalSize int64
 }
 
 type getSizeFn func(item scannerItem) (sizeSummary, error)
@@ -1153,59 +1146,6 @@ func applyLifecycleAction(ctx context.Context, action lifecycle.Action, objLayer
 // objectPath returns the prefix and object name.
 func (i *scannerItem) objectPath() string {
 	return path.Join(i.prefix, i.objectName)
-}
-
-// healReplication will heal a scanned item that has failed replication.
-func (i *scannerItem) healReplication(ctx context.Context, o ObjectLayer, oi ObjectInfo, sizeS *sizeSummary) {
-	if oi.DeleteMarker || !oi.VersionPurgeStatus.Empty() {
-		// Heal delete marker replication failure or versioned delete replication failure
-		if oi.ReplicationStatus == replication.Pending ||
-			oi.ReplicationStatus == replication.Failed ||
-			oi.VersionPurgeStatus == Failed || oi.VersionPurgeStatus == Pending {
-			i.healReplicationDeletes(ctx, o, oi)
-			return
-		}
-	}
-	switch oi.ReplicationStatus {
-	case replication.Pending:
-		sizeS.pendingCount++
-		sizeS.pendingSize += oi.Size
-		globalReplicationPool.queueReplicaTask(ctx, ReplicateObjectInfo{ObjectInfo: oi, OpType: replication.HealReplicationType})
-	case replication.Failed:
-		sizeS.failedSize += oi.Size
-		sizeS.failedCount++
-		globalReplicationPool.queueReplicaTask(ctx, ReplicateObjectInfo{ObjectInfo: oi, OpType: replication.HealReplicationType})
-	case replication.Completed, "COMPLETE":
-		sizeS.replicatedSize += oi.Size
-	case replication.Replica:
-		sizeS.replicaSize += oi.Size
-	}
-}
-
-// healReplicationDeletes will heal a scanned deleted item that failed to replicate deletes.
-func (i *scannerItem) healReplicationDeletes(ctx context.Context, o ObjectLayer, oi ObjectInfo) {
-	// Handle soft delete and permanent delete failures here.
-	if oi.DeleteMarker || !oi.VersionPurgeStatus.Empty() {
-		versionID := ""
-		dmVersionID := ""
-		if oi.VersionPurgeStatus.Empty() {
-			dmVersionID = oi.VersionID
-		} else {
-			versionID = oi.VersionID
-		}
-		globalReplicationPool.queueReplicaDeleteTask(ctx, DeletedObjectVersionInfo{
-			DeletedObject: DeletedObject{
-				ObjectName:                    oi.Name,
-				DeleteMarkerVersionID:         dmVersionID,
-				VersionID:                     versionID,
-				DeleteMarkerReplicationStatus: string(oi.ReplicationStatus),
-				DeleteMarkerMTime:             DeleteMarkerMTime{oi.ModTime},
-				DeleteMarker:                  oi.DeleteMarker,
-				VersionPurgeStatus:            oi.VersionPurgeStatus,
-			},
-			Bucket: oi.Bucket,
-		})
-	}
 }
 
 type dynamicSleeper struct {

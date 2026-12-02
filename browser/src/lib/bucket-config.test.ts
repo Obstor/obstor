@@ -16,6 +16,7 @@ import {
   publicAccessFromPolicy,
   quotaBytes,
   quotaFields,
+  replicationValid,
   sectionConfig,
   sectionDirty,
   tagError,
@@ -179,6 +180,7 @@ const parsed = parseBucketConfig(
     quota: { type: "fifo", bytes: 1.5 * TB },
     encryption: true,
     tags: [{ key: "team", value: "a" }],
+    replication: "",
   },
   "writeonly",
   { s3Enabled: false, sftpEnabled: true },
@@ -197,7 +199,14 @@ assert.deepEqual(parsed.config, {
 });
 assert.deepEqual(parsed.readable, ALL_READABLE);
 const hidden = parseBucketConfig(
-  { versioning: null, objectLock: null, quota: null, encryption: null, tags: null },
+  {
+    versioning: null,
+    objectLock: null,
+    quota: null,
+    encryption: null,
+    tags: null,
+    replication: null,
+  },
   null,
   null,
 );
@@ -214,8 +223,17 @@ const fsMode = {
   autoEncryption: false,
   tags: true,
   backend: false,
+  replication: false,
+  replicationDefault: "off",
+  regions: 1,
 };
-const erasure = { ...fsMode, versioning: true, objectLock: true, encryption: true };
+const erasure = {
+  ...fsMode,
+  versioning: true,
+  objectLock: true,
+  encryption: true,
+  replication: true,
+};
 const backend = { ...fsMode, quota: false, tags: false, backend: true };
 const ctx = (over: object = {}) => ({
   features: fsMode,
@@ -446,3 +464,12 @@ assert.deepEqual(
 );
 
 console.log("bucket-config tests passed");
+assert.equal(controlReason("replication", ctx({ features: fsMode })), ERASURE);
+assert.equal(controlReason("replication", ctx({ features: erasure })), null);
+const replBase = createdConfig(false);
+assert.deepEqual(configChanges(replBase, { ...replBase, replication: "regions:2" }), {
+  changes: [{ label: "Replication", rpc: "SetBucketReplication", params: { policy: "regions:2" } }],
+});
+assert.ok("error" in configChanges(replBase, { ...replBase, replication: "regions:" }));
+assert.ok("error" in configChanges(replBase, { ...replBase, replication: "nodes:33" }));
+assert.ok(replicationValid("off") && replicationValid("") && !replicationValid("zones:2"));

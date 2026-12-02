@@ -28,7 +28,7 @@ import (
 
 	xhttp "github.com/obstor/obstor/cmd/http"
 	"github.com/obstor/obstor/cmd/logger"
-	"github.com/obstor/obstor/pkg/bucket/replication"
+	"github.com/obstor/obstor/pkg/placement"
 	"github.com/obstor/obstor/pkg/sync/errgroup"
 )
 
@@ -87,16 +87,15 @@ func (fi FileInfo) IsValid() bool {
 	if fi.Deleted {
 		return true
 	}
-	// Block-replicated objects are valid if they have blocks.
-	if len(fi.Blocks) > 0 {
-		return true
-	}
-	// Legacy erasure-coded validation.
 	dataBlocks := fi.Erasure.DataBlocks
 	parityBlocks := fi.Erasure.ParityBlocks
 	correctIndexes := (fi.Erasure.Index > 0 &&
 		fi.Erasure.Index <= dataBlocks+parityBlocks &&
 		len(fi.Erasure.Distribution) == (dataBlocks+parityBlocks))
+	if dataBlocks == 1 {
+		// Replicas use copies of one data shard as parity shards.
+		return correctIndexes
+	}
 	return ((dataBlocks >= parityBlocks) &&
 		(dataBlocks != 0) && (parityBlocks != 0) &&
 		correctIndexes)
@@ -147,12 +146,6 @@ func (fi FileInfo) ToObjectInfo(bucket, object string) ObjectInfo {
 		objInfo.UserTags = tags
 	}
 
-	// Add replication status to the object info
-	objInfo.ReplicationStatus = replication.StatusType(fi.Metadata[xhttp.AmzBucketReplicationStatus])
-	if fi.Deleted {
-		objInfo.ReplicationStatus = replication.StatusType(fi.DeleteMarkerReplicationStatus)
-	}
-
 	objInfo.TransitionStatus = fi.TransitionStatus
 
 	// etag/md5Sum has already been extracted. We need to
@@ -170,7 +163,6 @@ func (fi FileInfo) ToObjectInfo(bucket, object string) ObjectInfo {
 	} else {
 		objInfo.StorageClass = globalObstorDefaultStorageClass
 	}
-	objInfo.VersionPurgeStatus = fi.VersionPurgeStatus
 	// Set restore status for transitioned object
 	if ongoing, exp, err := parseRestoreHeaderFromMeta(fi.Metadata); err == nil {
 		objInfo.RestoreOngoing = ongoing
@@ -244,13 +236,7 @@ func findFileInfoInQuorum(ctx context.Context, metaArr []FileInfo, modTime time.
 			for _, part := range meta.Parts {
 				fmt.Fprintf(h, "part.%d", part.Number)
 			}
-			if len(meta.Blocks) > 0 {
-				for _, blk := range meta.Blocks {
-					fmt.Fprintf(h, "block.%s", blk.Hash)
-				}
-			} else {
-				fmt.Fprintf(h, "%v", meta.Erasure.Distribution)
-			}
+			fmt.Fprintf(h, "%v", meta.Erasure.Distribution)
 			// make sure that length of Data is same
 			fmt.Fprintf(h, "%v", len(meta.Data))
 			metaHashes[i] = hex.EncodeToString(h.Sum(nil))
@@ -307,9 +293,7 @@ func writeUniqueFileInfo(ctx context.Context, disks []StorageAPI, bucket, prefix
 			}
 			// Pick one FileInfo for a disk at index.
 			fi := files[index]
-			if len(fi.Blocks) == 0 {
-				fi.Erasure.Index = index + 1
-			}
+			fi.Erasure.Index = index + 1
 			if fi.IsValid() {
 				return disks[index].WriteMetadata(ctx, bucket, prefix, fi)
 			}
@@ -334,9 +318,13 @@ func objectQuorumFromMeta(ctx context.Context, partsMetaData []FileInfo, errs []
 		return 0, 0, err
 	}
 
-	// Block-replicated objects use replication config for quorums.
-	if len(latestFileInfo.Blocks) > 0 || globalIsReplicated {
-		return globalReplicationConfig.ReadQuorum(), globalReplicationConfig.WriteQuorum(), nil
+	if foreignGeometry(latestFileInfo, len(partsMetaData)) {
+		return 0, 0, errFileNotFound
+	}
+
+	// One replica meets read quorum.
+	if latestFileInfo.Erasure.DataBlocks == 1 {
+		return 1, placement.WriteQuorum(1 + latestFileInfo.Erasure.ParityBlocks), nil
 	}
 
 	dataBlocks := latestFileInfo.Erasure.DataBlocks
@@ -353,4 +341,33 @@ func objectQuorumFromMeta(ctx context.Context, partsMetaData []FileInfo, errs []
 	// Since all the valid erasure code meta updated at the same time are equivalent, pass dataBlocks
 	// from latestFileInfo to get the quorum
 	return dataBlocks, writeQuorum, nil
+}
+
+// objectGeometry returns shard counts and write quorum for a new object.
+func (er erasureObjects) objectGeometry(opts ObjectOptions) (parity, data, writeQuorum int) {
+	n := len(er.getDisks())
+	if er.replica {
+		return n - 1, 1, placement.WriteQuorum(n)
+	}
+	parity = n / 2
+	if !opts.MaxParity {
+		parity = globalStorageClass.GetParityForSC(opts.UserDefined[xhttp.AmzStorageClass])
+		if parity <= 0 {
+			parity = er.defaultParityCount
+		}
+	}
+	data = n - parity
+	writeQuorum = data
+	if data == parity {
+		writeQuorum++
+	}
+	return parity, data, writeQuorum
+}
+
+// metaWriteQuorum returns write quorum for deletes and metadata updates.
+func (er erasureObjects) metaWriteQuorum(n int) int {
+	if er.replica {
+		return placement.WriteQuorum(n)
+	}
+	return getWriteQuorum(n)
 }

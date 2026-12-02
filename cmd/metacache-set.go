@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/obstor/obstor/cmd/logger"
@@ -587,6 +588,12 @@ func (er *erasureObjects) listPath(ctx context.Context, o listPathOptions) (entr
 	if askDisks == -1 || er.setDriveCount == 4 {
 		askDisks = len(disks) // with 'strict' quorum list on all online disks.
 		listingQuorum = getReadQuorum(er.setDriveCount)
+	}
+
+	if atomic.LoadUint32(&replicasInUse) == 1 {
+		// Copies live on disks of set
+		askDisks = len(disks)
+		listingQuorum = 1
 	}
 
 	if len(disks) < askDisks {

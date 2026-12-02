@@ -48,6 +48,7 @@ import (
 	"github.com/obstor/obstor/pkg/env"
 	"github.com/obstor/obstor/pkg/handlers"
 	"github.com/obstor/obstor/pkg/kms"
+	"github.com/obstor/obstor/pkg/placement"
 	"github.com/urfave/cli"
 )
 
@@ -361,9 +362,11 @@ func handleCommonEnvVars() {
 		}
 	}
 
-	// Detect block replication mode early from env vars.
-	if env.IsSet("OBSTOR_ZONE") || env.IsSet("OBSTOR_REPLICATION_FACTOR") {
-		globalIsReplicated = true
+	if globalReplicationPolicy, err = placement.ParsePolicy(env.Get(placement.EnvReplication, "")); err != nil {
+		logger.Fatal(err, "Invalid %s", placement.EnvReplication)
+	}
+	if globalReplicationTopology, err = placement.ParseTopology(env.Get(placement.EnvRegions, "")); err != nil {
+		logger.Fatal(err, "Invalid %s", placement.EnvRegions)
 	}
 
 	if env.IsSet(config.EnvKMSSecretKey) && env.IsSet(config.EnvKESEndpoint) {

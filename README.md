@@ -10,7 +10,7 @@ use the [Obstor Kubernetes Operator](https://github.com/obstor/operator/blob/mas
 
 Use the following commands to run a standalone Obstor server on a Docker container.
 
-Standalone Obstor servers are best suited for early development and evaluation. Certain features such as versioning, object locking, and bucket replication
+Standalone Obstor servers are best suited for early development and evaluation. Certain features such as versioning, object locking, and replication policies
 require distributed deploying Obstor with Erasure Coding. For extended development and production, deploy Obstor with Erasure Coding enabled - specifically,
 with a *minimum* of 4 drives per Obstor server. See [Obstor Erasure Code Quickstart Guide](https://obstor.net/docs/obstor-erasure-code-quickstart-guide)
 for more complete documentation.
@@ -39,7 +39,7 @@ see https://obstor.net/docs/ and click **OBSTOR SDKS** in the navigation to view
 
 Use the following commands to run a standalone Obstor server on macOS.
 
-Standalone Obstor servers are best suited for early development and evaluation. Certain features such as versioning, object locking, and bucket replication
+Standalone Obstor servers are best suited for early development and evaluation. Certain features such as versioning, object locking, and replication policies
 require distributed deploying Obstor with Erasure Coding. For extended development and production, deploy Obstor with Erasure Coding enabled - specifically,
 with a *minimum* of 4 drives per Obstor server. See [Obstor Erasure Code Quickstart Guide](https://obstor.net/docs/obstor-erasure-code-quickstart-guide)
 for more complete documentation.
@@ -74,7 +74,7 @@ You can also connect using any S3-compatible tool, such as `rclone`, `rsync` (ov
 see https://obstor.net/docs/ and click **OBSTOR SDKS** in the navigation to view Obstor SDKs for supported languages.
 
 
-> NOTE: Standalone Obstor servers are best suited for early development and evaluation. Certain features such as versioning, object locking, and bucket replication
+> NOTE: Standalone Obstor servers are best suited for early development and evaluation. Certain features such as versioning, object locking, and replication policies
 require distributed deploying Obstor with Erasure Coding. For extended development and production, deploy Obstor with Erasure Coding enabled - specifically,
 with a *minimum* of 4 drives per Obstor server. See [Obstor Erasure Code Quickstart Guide](https://obstor.net/docs/obstor-erasure-code-quickstart-guide)
 for more complete documentation.
@@ -101,7 +101,7 @@ You can also connect using any S3-compatible tool, such as `rclone`, `rsync` (ov
 [Test using an S3 client](#test-using-an-s3-client) for more information. For application developers,
 see https://obstor.net/docs/ and click **OBSTOR SDKS** in the navigation to view Obstor SDKs for supported languages.
 
-> NOTE: Standalone Obstor servers are best suited for early development and evaluation. Certain features such as versioning, object locking, and bucket replication
+> NOTE: Standalone Obstor servers are best suited for early development and evaluation. Certain features such as versioning, object locking, and replication policies
 require distributed deploying Obstor with Erasure Coding. For extended development and production, deploy Obstor with Erasure Coding enabled - specifically,
 with a *minimum* of 4 drives per Obstor server. See [Obstor Erasure Code Quickstart Guide](https://obstor.net/docs/obstor-erasure-code-quickstart-guide)
 for more complete documentation.
@@ -123,7 +123,7 @@ You can also connect using any S3-compatible tool, such as `rclone`, `rsync` (ov
 see https://obstor.net/docs/ and click **OBSTOR SDKS** in the navigation to view Obstor SDKs for supported languages.
 
 
-> NOTE: Standalone Obstor servers are best suited for early development and evaluation. Certain features such as versioning, object locking, and bucket replication
+> NOTE: Standalone Obstor servers are best suited for early development and evaluation. Certain features such as versioning, object locking, and replication policies
 require distributed deploying Obstor with Erasure Coding. For extended development and production, deploy Obstor with Erasure Coding enabled - specifically,
 with a *minimum* of 4 drives per Obstor server. See [Obstor Erasure Code Quickstart Guide](https://obstor.net/docs/obstor-erasure-code-quickstart-guide)
 for more complete documentation.

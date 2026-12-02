@@ -27,6 +27,7 @@ import (
 	"net/http"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dustin/go-humanize"
@@ -37,6 +38,7 @@ import (
 	"github.com/obstor/obstor/pkg/dsync"
 	"github.com/obstor/obstor/pkg/env"
 	"github.com/obstor/obstor/pkg/madmin"
+	"github.com/obstor/obstor/pkg/placement"
 	"github.com/obstor/obstor/pkg/sync/errgroup"
 
 	"github.com/dchest/siphash"
@@ -75,6 +77,9 @@ type erasureSets struct {
 	// List of endpoints provided on the command line.
 	endpoints Endpoints
 
+	// Disk regions and nodes per set.
+	layouts [][]placement.Disk
+
 	// String version of all the endpoints, an optimization
 	// to avoid url.String() conversion taking CPU on
 	// large disk setups.
@@ -98,6 +103,7 @@ type erasureSets struct {
 
 	mrfMU         sync.Mutex
 	mrfOperations map[healSource]int
+	mrfOverflowed uint32 // 1 if pending operations were dropped
 }
 
 func isEndpointConnected(diskMap map[string]StorageAPI, endpoint string) bool {
@@ -369,6 +375,11 @@ func newErasureSets(ctx context.Context, endpoints Endpoints, storageDisks []Sto
 		deploymentID:       uuid.MustParse(format.ID),
 		mrfOperations:      make(map[healSource]int),
 		poolIndex:          poolIdx,
+	}
+
+	var err error
+	if s.layouts, err = setLayouts(endpoints, setCount, setDriveCount); err != nil {
+		return nil, err
 	}
 
 	mutex := newNSLock(globalIsDistErasure)
@@ -859,44 +870,46 @@ func (s *erasureSets) ListBuckets(ctx context.Context) (buckets []BucketInfo, er
 
 // GetObjectNInfo - returns object info and locked object ReadCloser
 func (s *erasureSets) GetObjectNInfo(ctx context.Context, bucket, object string, rs *HTTPRangeSpec, h http.Header, lockType LockType, opts ObjectOptions) (gr *GetObjectReader, err error) {
-	set := s.getHashedSet(object)
-	auditObjectErasureSet(ctx, object, set)
-	return set.GetObjectNInfo(ctx, bucket, object, rs, h, lockType, opts)
+	return located(ctx, s, bucket, object, opts.VersionID, func(set *erasureObjects) (*GetObjectReader, error) {
+		return set.GetObjectNInfo(ctx, bucket, object, rs, h, lockType, opts)
+	})
 }
 
 func (s *erasureSets) parentDirIsObject(ctx context.Context, bucket, parent string) bool {
 	if parent == "." {
 		return false
 	}
-	return s.getHashedSet(parent).parentDirIsObject(ctx, bucket, parent)
+	return s.setFor(bucket, parent).parentDirIsObject(ctx, bucket, parent)
 }
 
 // PutObject - writes an object to hashedSet based on the object name.
 func (s *erasureSets) PutObject(ctx context.Context, bucket string, object string, data *PutObjReader, opts ObjectOptions) (objInfo ObjectInfo, err error) {
-	set := s.getHashedSet(object)
+	set := s.setFor(bucket, object)
 	auditObjectErasureSet(ctx, object, set)
 	opts.ParentIsObject = s.parentDirIsObject
-	return set.PutObject(ctx, bucket, object, data, opts)
+	objInfo, err = set.PutObject(ctx, bucket, object, data, opts)
+	s.purgeOverwritten(bucket, object, set, opts, err)
+	return objInfo, err
 }
 
 // GetObjectInfo - reads object metadata from the hashedSet based on the object name.
 func (s *erasureSets) GetObjectInfo(ctx context.Context, bucket, object string, opts ObjectOptions) (objInfo ObjectInfo, err error) {
-	set := s.getHashedSet(object)
-	auditObjectErasureSet(ctx, object, set)
-	return set.GetObjectInfo(ctx, bucket, object, opts)
+	return located(ctx, s, bucket, object, opts.VersionID, func(set *erasureObjects) (ObjectInfo, error) {
+		return set.GetObjectInfo(ctx, bucket, object, opts)
+	})
 }
 
 // DeleteObject - deletes an object from the hashedSet based on the object name.
 func (s *erasureSets) DeleteObject(ctx context.Context, bucket string, object string, opts ObjectOptions) (objInfo ObjectInfo, err error) {
-	set := s.getHashedSet(object)
-	auditObjectErasureSet(ctx, object, set)
-	return set.DeleteObject(ctx, bucket, object, opts)
+	if !opts.Versioned && !opts.VersionSuspended || opts.VersionID != "" {
+		defer s.purgeStrays(ctx, bucket, object, opts.VersionID, s.setFor(bucket, object))
+	}
+	return located(ctx, s, bucket, object, opts.VersionID, func(set *erasureObjects) (ObjectInfo, error) {
+		return set.DeleteObject(ctx, bucket, object, opts)
+	})
 }
 
-// DeleteObjects - bulk delete of objects
-// Bulk delete is only possible within one set. For that purpose
-// objects are group by set first, and then bulk delete is invoked
-// for each set, the error response of each delete will be returned
+// DeleteObjects deletes objects in batches and returns per-object errors.
 func (s *erasureSets) DeleteObjects(ctx context.Context, bucket string, objects []ObjectToDelete, opts ObjectOptions) ([]DeletedObject, []error) {
 	type delObj struct {
 		// Set index associated to this object
@@ -926,16 +939,24 @@ func (s *erasureSets) DeleteObjects(ctx context.Context, bucket string, objects 
 	// A map between a set and its associated objects
 	var objSetMap = make(map[int][]delObj)
 
-	// Group objects by set index
+	// Group by set for erasure coding and by object for replication.
+	replicated := bucketReplicationPolicy(bucket).Enabled()
 	for i, object := range objects {
 		index := s.getHashedSetIndex(object.ObjectName)
+		if replicated {
+			index = i
+		}
 		objSetMap[index] = append(objSetMap[index], delObj{setIndex: index, origIndex: i, object: object})
 	}
 
-	// Invoke bulk delete on objects per set and save
-	// the result of the delete operation
+	// Run each batch and store results in request order.
 	for _, objsGroup := range objSetMap {
-		set := s.getHashedSet(objsGroup[0].object.ObjectName)
+		set := s.setFor(bucket, objsGroup[0].object.ObjectName)
+		for _, obj := range objsGroup {
+			if !opts.Versioned && !opts.VersionSuspended || obj.object.VersionID != "" {
+				defer s.purgeStrays(ctx, bucket, obj.object.ObjectName, obj.object.VersionID, set)
+			}
+		}
 		dobjects, errs := set.DeleteObjects(ctx, bucket, toNames(objsGroup), opts)
 		for i, obj := range objsGroup {
 			delErrs[obj.origIndex] = errs[i]
@@ -951,12 +972,20 @@ func (s *erasureSets) DeleteObjects(ctx context.Context, bucket string, objects 
 
 // CopyObject - copies objects from one hashedSet to another hashedSet, on server side.
 func (s *erasureSets) CopyObject(ctx context.Context, srcBucket, srcObject, dstBucket, dstObject string, srcInfo ObjectInfo, srcOpts, dstOpts ObjectOptions) (objInfo ObjectInfo, err error) {
-	srcSet := s.getHashedSet(srcObject)
-	dstSet := s.getHashedSet(dstObject)
+	dstSet := s.setFor(dstBucket, dstObject)
+	srcSet := dstSet
+	cpSrcDstSame := srcBucket == dstBucket && srcObject == dstObject
+	if cpSrcDstSame {
+		// Locate current disks for in-place updates.
+		if _, err := srcSet.GetObjectInfo(ctx, srcBucket, srcObject, srcOpts); isErrObjectNotFound(err) || isErrVersionNotFound(err) {
+			if holder := s.holderSet(ctx, srcBucket, srcObject, srcOpts.VersionID, srcSet); holder != nil {
+				srcSet = holder
+			}
+		}
+	}
 
 	auditObjectErasureSet(ctx, dstObject, dstSet)
 
-	cpSrcDstSame := srcSet == dstSet
 	// Check if this request is only metadata update.
 	if cpSrcDstSame && srcInfo.metadataOnly {
 		// Version ID is set for the destination and source == destination version ID.
@@ -993,14 +1022,14 @@ func (s *erasureSets) CopyObject(ctx context.Context, srcBucket, srcObject, dstB
 func (s *erasureSets) ListMultipartUploads(ctx context.Context, bucket, prefix, keyMarker, uploadIDMarker, delimiter string, maxUploads int) (result ListMultipartsInfo, err error) {
 	// In list multipart uploads we are going to treat input prefix as the object,
 	// this means that we are not supporting directory navigation.
-	set := s.getHashedSet(prefix)
+	set := s.setFor(bucket, prefix)
 	auditObjectErasureSet(ctx, prefix, set)
 	return set.ListMultipartUploads(ctx, bucket, prefix, keyMarker, uploadIDMarker, delimiter, maxUploads)
 }
 
 // Initiate a new multipart upload on a hashedSet based on object name.
 func (s *erasureSets) NewMultipartUpload(ctx context.Context, bucket, object string, opts ObjectOptions) (uploadID string, err error) {
-	set := s.getHashedSet(object)
+	set := s.setFor(bucket, object)
 	auditObjectErasureSet(ctx, object, set)
 	return set.NewMultipartUpload(ctx, bucket, object, opts)
 }
@@ -1008,45 +1037,47 @@ func (s *erasureSets) NewMultipartUpload(ctx context.Context, bucket, object str
 // Copies a part of an object from source hashedSet to destination hashedSet.
 func (s *erasureSets) CopyObjectPart(ctx context.Context, srcBucket, srcObject, destBucket, destObject string, uploadID string, partID int,
 	startOffset int64, length int64, srcInfo ObjectInfo, srcOpts, dstOpts ObjectOptions) (partInfo PartInfo, err error) {
-	destSet := s.getHashedSet(destObject)
+	destSet := s.setFor(destBucket, destObject)
 	auditObjectErasureSet(ctx, destObject, destSet)
 	return destSet.PutObjectPart(ctx, destBucket, destObject, uploadID, partID, NewPutObjReader(srcInfo.Reader), dstOpts)
 }
 
 // PutObjectPart - writes part of an object to hashedSet based on the object name.
 func (s *erasureSets) PutObjectPart(ctx context.Context, bucket, object, uploadID string, partID int, data *PutObjReader, opts ObjectOptions) (info PartInfo, err error) {
-	set := s.getHashedSet(object)
+	set := s.setFor(bucket, object)
 	auditObjectErasureSet(ctx, object, set)
 	return set.PutObjectPart(ctx, bucket, object, uploadID, partID, data, opts)
 }
 
 // GetMultipartInfo - return multipart metadata info uploaded at hashedSet.
 func (s *erasureSets) GetMultipartInfo(ctx context.Context, bucket, object, uploadID string, opts ObjectOptions) (result MultipartInfo, err error) {
-	set := s.getHashedSet(object)
+	set := s.setFor(bucket, object)
 	auditObjectErasureSet(ctx, object, set)
 	return set.GetMultipartInfo(ctx, bucket, object, uploadID, opts)
 }
 
 // ListObjectParts - lists all uploaded parts to an object in hashedSet.
 func (s *erasureSets) ListObjectParts(ctx context.Context, bucket, object, uploadID string, partNumberMarker int, maxParts int, opts ObjectOptions) (result ListPartsInfo, err error) {
-	set := s.getHashedSet(object)
+	set := s.setFor(bucket, object)
 	auditObjectErasureSet(ctx, object, set)
 	return set.ListObjectParts(ctx, bucket, object, uploadID, partNumberMarker, maxParts, opts)
 }
 
 // Aborts an in-progress multipart operation on hashedSet based on the object name.
 func (s *erasureSets) AbortMultipartUpload(ctx context.Context, bucket, object, uploadID string, opts ObjectOptions) error {
-	set := s.getHashedSet(object)
+	set := s.setFor(bucket, object)
 	auditObjectErasureSet(ctx, object, set)
 	return set.AbortMultipartUpload(ctx, bucket, object, uploadID, opts)
 }
 
 // CompleteMultipartUpload - completes a pending multipart transaction, on hashedSet based on object name.
 func (s *erasureSets) CompleteMultipartUpload(ctx context.Context, bucket, object, uploadID string, uploadedParts []CompletePart, opts ObjectOptions) (objInfo ObjectInfo, err error) {
-	set := s.getHashedSet(object)
+	set := s.setFor(bucket, object)
 	auditObjectErasureSet(ctx, object, set)
 	opts.ParentIsObject = s.parentDirIsObject
-	return set.CompleteMultipartUpload(ctx, bucket, object, uploadID, uploadedParts, opts)
+	objInfo, err = set.CompleteMultipartUpload(ctx, bucket, object, uploadID, uploadedParts, opts)
+	s.purgeOverwritten(bucket, object, set, opts, err)
+	return objInfo, err
 }
 
 /*
@@ -1317,38 +1348,42 @@ func (s *erasureSets) HealBucket(ctx context.Context, bucket string, opts madmin
 
 // HealObject - heals inconsistent object on a hashedSet based on object name.
 func (s *erasureSets) HealObject(ctx context.Context, bucket, object, versionID string, opts madmin.HealOpts) (madmin.HealResultItem, error) {
-	return s.getHashedSet(object).HealObject(ctx, bucket, object, versionID, opts)
+	return located(ctx, s, bucket, object, versionID, func(set *erasureObjects) (madmin.HealResultItem, error) {
+		return set.HealObject(ctx, bucket, object, versionID, opts)
+	})
 }
 
 // PutObjectMetadata - replace or add metadata to an existing object/version
 func (s *erasureSets) PutObjectMetadata(ctx context.Context, bucket, object string, opts ObjectOptions) (ObjectInfo, error) {
-	er := s.getHashedSet(object)
-	return er.PutObjectMetadata(ctx, bucket, object, opts)
+	return located(ctx, s, bucket, object, opts.VersionID, func(er *erasureObjects) (ObjectInfo, error) {
+		return er.PutObjectMetadata(ctx, bucket, object, opts)
+	})
 }
 
 // PutObjectTags - replace or add tags to an existing object
 func (s *erasureSets) PutObjectTags(ctx context.Context, bucket, object string, tags string, opts ObjectOptions) (ObjectInfo, error) {
-	er := s.getHashedSet(object)
-	return er.PutObjectTags(ctx, bucket, object, tags, opts)
+	return located(ctx, s, bucket, object, opts.VersionID, func(er *erasureObjects) (ObjectInfo, error) {
+		return er.PutObjectTags(ctx, bucket, object, tags, opts)
+	})
 }
 
 // DeleteObjectTags - delete object tags from an existing object
 func (s *erasureSets) DeleteObjectTags(ctx context.Context, bucket, object string, opts ObjectOptions) (ObjectInfo, error) {
-	er := s.getHashedSet(object)
-	return er.DeleteObjectTags(ctx, bucket, object, opts)
+	return located(ctx, s, bucket, object, opts.VersionID, func(er *erasureObjects) (ObjectInfo, error) {
+		return er.DeleteObjectTags(ctx, bucket, object, opts)
+	})
 }
 
 // GetObjectTags - get object tags from an existing object
 func (s *erasureSets) GetObjectTags(ctx context.Context, bucket, object string, opts ObjectOptions) (*tags.Tags, error) {
-	er := s.getHashedSet(object)
-	return er.GetObjectTags(ctx, bucket, object, opts)
+	return located(ctx, s, bucket, object, opts.VersionID, func(er *erasureObjects) (*tags.Tags, error) {
+		return er.GetObjectTags(ctx, bucket, object, opts)
+	})
 }
 
-// maintainMRFList gathers the list of successful partial uploads
-// from all underlying er.sets and puts them in a global map which
-// should not have more than 10000 entries.
+// maintainMRFList collects partial writes and deletes across sets.
 func (s *erasureSets) maintainMRFList() {
-	var agg = make(chan partialOperation, 10000)
+	var agg = make(chan partialOperation, mrfMaxOps)
 	for i, er := range s.sets {
 		go func(c <-chan partialOperation, setIndex int) {
 			for msg := range c {
@@ -1356,6 +1391,7 @@ func (s *erasureSets) maintainMRFList() {
 				select {
 				case agg <- msg:
 				default:
+					atomic.StoreUint32(&s.mrfOverflowed, 1)
 				}
 			}
 		}(er.mrfOpCh, i)
@@ -1363,8 +1399,9 @@ func (s *erasureSets) maintainMRFList() {
 
 	for fOp := range agg {
 		s.mrfMU.Lock()
-		if len(s.mrfOperations) > 10000 {
+		if len(s.mrfOperations) > mrfMaxOps {
 			s.mrfMU.Unlock()
+			atomic.StoreUint32(&s.mrfOverflowed, 1)
 			continue
 		}
 		s.mrfOperations[healSource{
@@ -1377,34 +1414,50 @@ func (s *erasureSets) maintainMRFList() {
 	}
 }
 
-// healMRFRoutine monitors new disks connection, sweep the MRF list
-// to find objects related to the new disk that needs to be healed.
+const (
+	mrfMaxOps        = 10000
+	mrfDrainInterval = 10 * time.Second
+)
+
+// healMRFRoutine queues healing for partial operations as disks reconnect.
+// Polling catches disks that reconnect without sending an event.
 func (s *erasureSets) healMRFRoutine() {
 	// Wait until background heal state is initialized
 	bgSeq := mustGetHealSequence(GlobalContext)
 
-	for setIndex := range s.setReconnectEvent {
-		// Get the list of objects related the er.set
-		// to which the connected disk belongs.
+	tick := time.NewTicker(mrfDrainInterval)
+	defer tick.Stop()
+	for {
+		reconnected := -1
+		select {
+		case setIndex, ok := <-s.setReconnectEvent:
+			if !ok {
+				return
+			}
+			reconnected = setIndex
+		case <-tick.C:
+		}
+
+		// Queue operations when a set reconnects or all target disks are online.
 		var mrfOperations []healSource
 		s.mrfMU.Lock()
-		for k, v := range s.mrfOperations {
-			if v == setIndex {
+		for k, setIndex := range s.mrfOperations {
+			if setIndex == reconnected || !anyOffline(s.setFor(k.bucket, k.object).getDisks()) {
 				mrfOperations = append(mrfOperations, k)
+				delete(s.mrfOperations, k)
 			}
 		}
+		pending := len(s.mrfOperations)
 		s.mrfMU.Unlock()
 
-		// Heal objects
 		for _, u := range mrfOperations {
 			waitForLowHTTPReq(globalHealConfig.IOCount, globalHealConfig.Sleep)
-
-			// Send an object to background heal
 			bgSeq.sourceCh <- u
+		}
 
-			s.mrfMU.Lock()
-			delete(s.mrfOperations, u)
-			s.mrfMU.Unlock()
+		// Heal all objects if operations were dropped and none remain queued.
+		if pending == 0 && atomic.CompareAndSwapUint32(&s.mrfOverflowed, 1, 0) {
+			go healAllObjects(GlobalContext)
 		}
 	}
 }

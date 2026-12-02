@@ -23,7 +23,6 @@ import (
 	"time"
 
 	humanize "github.com/dustin/go-humanize"
-	"github.com/obstor/obstor/pkg/bucket/replication"
 	"github.com/obstor/obstor/pkg/hash"
 	"github.com/obstor/obstor/pkg/madmin"
 )
@@ -139,7 +138,6 @@ type ObjectInfo struct {
 	// Specify object storage class
 	StorageClass string
 
-	ReplicationStatus replication.StatusType
 	// User-Defined metadata
 	UserDefined map[string]string
 
@@ -166,8 +164,6 @@ type ObjectInfo struct {
 	// backendType indicates which backend filled this structure
 	backendType BackendType
 
-	VersionPurgeStatus VersionPurgeStatusType
-
 	// The total count of all versions of this object
 	NumVersions int
 	//  The modtime of the successor object version if any
@@ -177,53 +173,44 @@ type ObjectInfo struct {
 // Clone - Returns a cloned copy of current objectInfo
 func (o ObjectInfo) Clone() (cinfo ObjectInfo) {
 	cinfo = ObjectInfo{
-		Bucket:             o.Bucket,
-		Name:               o.Name,
-		ModTime:            o.ModTime,
-		Size:               o.Size,
-		IsDir:              o.IsDir,
-		ETag:               o.ETag,
-		InnerETag:          o.InnerETag,
-		VersionID:          o.VersionID,
-		IsLatest:           o.IsLatest,
-		DeleteMarker:       o.DeleteMarker,
-		TransitionStatus:   o.TransitionStatus,
-		RestoreExpires:     o.RestoreExpires,
-		RestoreOngoing:     o.RestoreOngoing,
-		ContentType:        o.ContentType,
-		ContentEncoding:    o.ContentEncoding,
-		Expires:            o.Expires,
-		CacheStatus:        o.CacheStatus,
-		CacheLookupStatus:  o.CacheLookupStatus,
-		StorageClass:       o.StorageClass,
-		ReplicationStatus:  o.ReplicationStatus,
-		UserTags:           o.UserTags,
-		Parts:              o.Parts,
-		Writer:             o.Writer,
-		Reader:             o.Reader,
-		PutObjReader:       o.PutObjReader,
-		metadataOnly:       o.metadataOnly,
-		versionOnly:        o.versionOnly,
-		keyRotation:        o.keyRotation,
-		backendType:        o.backendType,
-		AccTime:            o.AccTime,
-		Legacy:             o.Legacy,
-		VersionPurgeStatus: o.VersionPurgeStatus,
-		NumVersions:        o.NumVersions,
-		SuccessorModTime:   o.SuccessorModTime,
+		Bucket:            o.Bucket,
+		Name:              o.Name,
+		ModTime:           o.ModTime,
+		Size:              o.Size,
+		IsDir:             o.IsDir,
+		ETag:              o.ETag,
+		InnerETag:         o.InnerETag,
+		VersionID:         o.VersionID,
+		IsLatest:          o.IsLatest,
+		DeleteMarker:      o.DeleteMarker,
+		TransitionStatus:  o.TransitionStatus,
+		RestoreExpires:    o.RestoreExpires,
+		RestoreOngoing:    o.RestoreOngoing,
+		ContentType:       o.ContentType,
+		ContentEncoding:   o.ContentEncoding,
+		Expires:           o.Expires,
+		CacheStatus:       o.CacheStatus,
+		CacheLookupStatus: o.CacheLookupStatus,
+		StorageClass:      o.StorageClass,
+		UserTags:          o.UserTags,
+		Parts:             o.Parts,
+		Writer:            o.Writer,
+		Reader:            o.Reader,
+		PutObjReader:      o.PutObjReader,
+		metadataOnly:      o.metadataOnly,
+		versionOnly:       o.versionOnly,
+		keyRotation:       o.keyRotation,
+		backendType:       o.backendType,
+		AccTime:           o.AccTime,
+		Legacy:            o.Legacy,
+		NumVersions:       o.NumVersions,
+		SuccessorModTime:  o.SuccessorModTime,
 	}
 	cinfo.UserDefined = make(map[string]string, len(o.UserDefined))
 	for k, v := range o.UserDefined {
 		cinfo.UserDefined[k] = v
 	}
 	return cinfo
-}
-
-// ReplicateObjectInfo represents object info to be replicated
-type ReplicateObjectInfo struct {
-	ObjectInfo
-	OpType     replication.Type
-	RetryCount uint32
 }
 
 // MultipartInfo captures metadata information about the uploadId

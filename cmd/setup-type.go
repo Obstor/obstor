@@ -35,9 +35,6 @@ const (
 
 	// BackendSetupType - backend setup type enum.
 	BackendSetupType
-
-	// ReplicatedSetupType - block replication setup type enum.
-	ReplicatedSetupType
 )
 
 func (setupType SetupType) String() string {
@@ -50,8 +47,6 @@ func (setupType SetupType) String() string {
 		return globalObstorModeDistErasure
 	case BackendSetupType:
 		return globalObstorModeBackendPrefix
-	case ReplicatedSetupType:
-		return "mode-server-replicated"
 	}
 
 	return "unknown"

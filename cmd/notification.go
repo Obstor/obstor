@@ -36,10 +36,7 @@ import (
 	"github.com/minio/highwayhash"
 	"github.com/obstor/obstor-go/v7/pkg/set"
 	"github.com/obstor/obstor/cmd/crypto"
-	xhttp "github.com/obstor/obstor/cmd/http"
 	"github.com/obstor/obstor/cmd/logger"
-	bandwidth "github.com/obstor/obstor/pkg/bandwidth"
-	bucketBandwidth "github.com/obstor/obstor/pkg/bucket/bandwidth"
 	"github.com/obstor/obstor/pkg/bucket/policy"
 	"github.com/obstor/obstor/pkg/event"
 	"github.com/obstor/obstor/pkg/madmin"
@@ -614,7 +611,6 @@ func (sys *NotificationSys) LoadBucketMetadata(ctx context.Context, bucketName s
 
 // DeleteBucketMetadata - calls DeleteBucketMetadata call on all peers
 func (sys *NotificationSys) DeleteBucketMetadata(ctx context.Context, bucketName string) {
-	globalReplicationStats.Delete(bucketName)
 	globalBucketMetadataSys.Remove(bucketName)
 	if localMetacacheMgr != nil {
 		localMetacacheMgr.deleteBucketCache(bucketName)
@@ -636,37 +632,6 @@ func (sys *NotificationSys) DeleteBucketMetadata(ctx context.Context, bucketName
 			logger.LogIf(logger.SetReqInfo(ctx, reqInfo), nErr.Err)
 		}
 	}
-}
-
-// GetClusterBucketStats - calls GetClusterBucketStats call on all peers for a cluster statistics view.
-func (sys *NotificationSys) GetClusterBucketStats(ctx context.Context, bucketName string) []BucketStats {
-	ng := WithNPeers(len(sys.peerClients))
-	bucketStats := make([]BucketStats, len(sys.peerClients))
-	for index, client := range sys.peerClients {
-		index := index
-		client := client
-		ng.Go(ctx, func() error {
-			if client == nil {
-				return errPeerNotReachable
-			}
-			bs, err := client.GetBucketStats(bucketName)
-			if err != nil {
-				return err
-			}
-			bucketStats[index] = bs
-			return nil
-		}, index, *client.host)
-	}
-	for _, nErr := range ng.Wait() {
-		reqInfo := (&logger.ReqInfo{}).AppendTags("peerAddress", nErr.Host.String())
-		if nErr.Err != nil {
-			logger.LogIf(logger.SetReqInfo(ctx, reqInfo), nErr.Err)
-		}
-	}
-	bucketStats = append(bucketStats, BucketStats{
-		ReplicationStats: globalReplicationStats.Get(bucketName),
-	})
-	return bucketStats
 }
 
 // Loads notification policies for all buckets into NotificationSys.
@@ -1390,10 +1355,6 @@ func (args eventArgs) ToEvent(escape bool) event.Event {
 func sendEvent(args eventArgs) {
 	args.Object.Size, _ = args.Object.GetActualSize()
 
-	// Avoid generating a notification for REPLICA creation event.
-	if _, ok := args.ReqParams[xhttp.ObstorSourceReplicationRequest]; ok {
-		return
-	}
 	// Remove sensitive encryption entries in metadata.
 	crypto.RemoveSensitiveEntries(args.Object.UserDefined)
 	crypto.RemoveInternalEntries(args.Object.UserDefined)
@@ -1408,53 +1369,6 @@ func sendEvent(args eventArgs) {
 	}
 
 	globalNotificationSys.Send(args)
-}
-
-// GetBandwidthReports - gets the bandwidth report from all nodes including self.
-func (sys *NotificationSys) GetBandwidthReports(ctx context.Context, buckets ...string) bandwidth.Report {
-	reports := make([]*bandwidth.Report, len(sys.peerClients))
-	g := errgroup.WithNErrs(len(sys.peerClients))
-	for index := range sys.peerClients {
-		if sys.peerClients[index] == nil {
-			continue
-		}
-		index := index
-		g.Go(func() error {
-			var err error
-			reports[index], err = sys.peerClients[index].MonitorBandwidth(ctx, buckets)
-			return err
-		}, index)
-	}
-
-	for index, err := range g.Wait() {
-		reqInfo := (&logger.ReqInfo{}).AppendTags("peerAddress",
-			sys.peerClients[index].host.String())
-		ctx := logger.SetReqInfo(ctx, reqInfo)
-		logger.LogOnceIf(ctx, err, sys.peerClients[index].host.String())
-	}
-	reports = append(reports, globalBucketMonitor.GetReport(bucketBandwidth.SelectBuckets(buckets...)))
-	consolidatedReport := bandwidth.Report{
-		BucketStats: make(map[string]bandwidth.Details),
-	}
-	for _, report := range reports {
-		if report == nil || report.BucketStats == nil {
-			continue
-		}
-		for bucket := range report.BucketStats {
-			d, ok := consolidatedReport.BucketStats[bucket]
-			if !ok {
-				consolidatedReport.BucketStats[bucket] = bandwidth.Details{}
-				d = consolidatedReport.BucketStats[bucket]
-				d.LimitInBytesPerSecond = report.BucketStats[bucket].LimitInBytesPerSecond
-			}
-			if d.LimitInBytesPerSecond < report.BucketStats[bucket].LimitInBytesPerSecond {
-				d.LimitInBytesPerSecond = report.BucketStats[bucket].LimitInBytesPerSecond
-			}
-			d.CurrentBandwidthInBytesPerSecond += report.BucketStats[bucket].CurrentBandwidthInBytesPerSecond
-			consolidatedReport.BucketStats[bucket] = d
-		}
-	}
-	return consolidatedReport
 }
 
 // GetClusterMetrics - gets the cluster metrics from all nodes excluding self.

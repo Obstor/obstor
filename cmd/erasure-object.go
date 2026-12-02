@@ -33,9 +33,9 @@ import (
 	xhttp "github.com/obstor/obstor/cmd/http"
 	"github.com/obstor/obstor/cmd/logger"
 	"github.com/obstor/obstor/pkg/bucket/lifecycle"
-	"github.com/obstor/obstor/pkg/bucket/replication"
 	"github.com/obstor/obstor/pkg/madmin"
 	"github.com/obstor/obstor/pkg/mimedb"
+	"github.com/obstor/obstor/pkg/placement"
 	"github.com/obstor/obstor/pkg/sync/errgroup"
 )
 
@@ -243,11 +243,6 @@ func (er erasureObjects) GetObject(ctx context.Context, bucket, object string, s
 }
 
 func (er erasureObjects) getObjectWithFileInfo(ctx context.Context, bucket, object string, startOffset int64, length int64, writer io.Writer, fi FileInfo, metaArr []FileInfo, onlineDisks []StorageAPI) error {
-	// Block-replicated objects use a different read path.
-	if len(fi.Blocks) > 0 {
-		return er.getBlockReplicatedObject(ctx, bucket, object, startOffset, length, writer, fi, onlineDisks)
-	}
-
 	// Reorder online disks based on erasure distribution order.
 	// Reorder parts metadata based on erasure distribution order.
 	onlineDisks, metaArr = shuffleDisksAndPartsMetadataByIndex(onlineDisks, metaArr, fi)
@@ -348,6 +343,8 @@ func (er erasureObjects) getObjectWithFileInfo(ctx context.Context, bucket, obje
 							go healObject(bucket, object, fi.VersionID, scan)
 						}
 					})
+					// Suppress shard errors after serving all requested bytes.
+					err = nil
 				}
 			}
 			if err != nil {
@@ -366,73 +363,6 @@ func (er erasureObjects) getObjectWithFileInfo(ctx context.Context, bucket, obje
 		partOffset = 0
 	} // End of read all parts loop.
 	// Return success.
-	return nil
-}
-
-// blockSliceBounds computes the readFrom:readTo of one a block's data
-func blockSliceBounds(blockStart, startOffset, length, written, blkSize int64) (readFrom, readTo int64, err error) {
-	readFrom = 0
-	readTo = blkSize
-	if blockStart < startOffset {
-		readFrom = startOffset - blockStart
-	}
-	remaining := length - written
-	if readTo-readFrom > remaining {
-		readTo = readFrom + remaining
-	}
-	// Handle blocks shorter than nominal size
-	if readFrom > blkSize || readTo > blkSize || readTo < readFrom {
-		return 0, 0, fmt.Errorf("block window [%d:%d] outside block of %d bytes: %w", readFrom, readTo, blkSize, errFileCorrupt)
-	}
-	return readFrom, readTo, nil
-}
-
-// getBlockReplicatedObject reads an object stored as content-addressed blocks.
-func (er erasureObjects) getBlockReplicatedObject(ctx context.Context, bucket, object string, startOffset int64, length int64, writer io.Writer, fi FileInfo, onlineDisks []StorageAPI) error {
-	if length < 0 {
-		length = fi.Size - startOffset
-	}
-	if startOffset > fi.Size || startOffset+length > fi.Size {
-		return InvalidRange{startOffset, length, fi.Size}
-	}
-
-	blockSize := globalReplicationConfig.BlockSize
-	if blockSize <= 0 {
-		blockSize = 1 << 20 // 1 MiB default
-	}
-
-	replicator := NewBlockReplicator(blockSize, globalReplicationConfig.ReplicationFactor)
-	startBlock, endBlock := replicator.BlockRange(startOffset, length, fi.Size)
-
-	var written int64
-	for i := startBlock; i <= endBlock && i < len(fi.Blocks); i++ {
-		blk := fi.Blocks[i]
-		data, err := replicator.ReadBlock(ctx, blk.Hash, onlineDisks)
-		if err != nil {
-			return toObjectErr(err, bucket, object)
-		}
-
-		// Corrupt blocks where stored bytes differ from its recorded size
-		if int64(len(data)) != blk.Size {
-			err = fmt.Errorf("%s/%s block %d: read %d bytes for a block recorded as %d: %w", bucket, object, i, len(data), blk.Size, errFileCorrupt)
-			logger.LogIf(ctx, err)
-			return toObjectErr(errFileCorrupt, bucket, object)
-		}
-
-		// Calculate the slice of this block that overlaps the requested range.
-		blockStart := int64(i) * blockSize
-		readFrom, readTo, err := blockSliceBounds(blockStart, startOffset, length, written, blk.Size)
-		if err != nil {
-			logger.LogIf(ctx, err)
-			return toObjectErr(errFileCorrupt, bucket, object)
-		}
-
-		n, err := writer.Write(data[readFrom:readTo])
-		if err != nil {
-			return err
-		}
-		written += int64(n)
-	}
 	return nil
 }
 
@@ -522,8 +452,8 @@ func (er erasureObjects) getObjectFileInfo(ctx context.Context, bucket, object s
 		missingBlocks++
 	}
 
-	// if missing metadata can be reconstructed, attempt to reconstruct.
-	if missingBlocks > 0 && missingBlocks < readQuorum {
+	// Heal missing metadata when enough shards are available.
+	if missingBlocks > 0 && (missingBlocks < readQuorum || fi.Erasure.DataBlocks == 1) {
 		if _, healing := er.getOnlineDisksWithHealing(); !healing {
 			go healObject(bucket, object, fi.VersionID, madmin.HealNormalScan)
 		}
@@ -546,13 +476,8 @@ func (er erasureObjects) getObjectInfo(ctx context.Context, bucket, object strin
 			objInfo.StorageClass = sc
 		}
 	}
-	if !fi.VersionPurgeStatus.Empty() && opts.VersionID != "" {
-		// Make sure to return object info to provide extra information.
-		return objInfo, toObjectErr(errMethodNotAllowed, bucket, object)
-	}
-
 	if fi.Deleted {
-		if opts.VersionID == "" || opts.DeleteMarker {
+		if opts.VersionID == "" {
 			return objInfo, toObjectErr(errFileNotFound, bucket, object)
 		}
 		// Make sure to return object info to provide extra information.
@@ -669,132 +594,7 @@ func rename(ctx context.Context, disks []StorageAPI, srcBucket, srcEntry, dstBuc
 // writes `xl.meta` which carries the necessary metadata for future
 // object operations.
 func (er erasureObjects) PutObject(ctx context.Context, bucket string, object string, data *PutObjReader, opts ObjectOptions) (objInfo ObjectInfo, err error) {
-	if globalIsReplicated {
-		return er.putBlockReplicatedObject(ctx, bucket, object, data, opts)
-	}
 	return er.putObject(ctx, bucket, object, data, opts)
-}
-
-// putBlockReplicatedObject stores an object using content-addressed block replication.
-func (er erasureObjects) putBlockReplicatedObject(ctx context.Context, bucket string, object string, r *PutObjReader, opts ObjectOptions) (objInfo ObjectInfo, err error) {
-	defer ObjectPathUpdated(pathJoin(bucket, object))
-
-	data := r.Reader
-	if opts.UserDefined == nil {
-		opts.UserDefined = make(map[string]string)
-	}
-
-	storageDisks := er.getDisks()
-	writeQuorum := globalReplicationConfig.WriteQuorum()
-	blockSize := globalReplicationConfig.BlockSize
-	if blockSize <= 0 {
-		blockSize = 1 << 20
-	}
-
-	if data.Size() < -1 {
-		return ObjectInfo{}, toObjectErr(errInvalidArgument)
-	}
-
-	if opts.ParentIsObject != nil && opts.ParentIsObject(ctx, bucket, path.Dir(object)) {
-		return ObjectInfo{}, toObjectErr(errFileParentIsFile, bucket, object)
-	}
-
-	replicator := NewBlockReplicator(blockSize, globalReplicationConfig.ReplicationFactor)
-
-	// Stream data in block-sized chunks: hash, store locally, replicate.
-	var blockRefs []BlockRef
-	buf := make([]byte, blockSize)
-	idx := 0
-	var totalSize int64
-
-	for {
-		n, readErr := io.ReadFull(data, buf)
-		if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
-			return ObjectInfo{}, readErr
-		}
-		if n == 0 {
-			break
-		}
-
-		blockData := buf[:n]
-		blockHash := hashBlockData(blockData)
-		blockRefs = append(blockRefs, BlockRef{
-			Hash:  blockHash,
-			Size:  int64(n),
-			Index: idx,
-		})
-		totalSize += int64(n)
-
-		// Write block to quorum of disks.
-		if err := replicator.WriteBlock(ctx, blockHash, blockData, storageDisks, writeQuorum); err != nil {
-			return ObjectInfo{}, toObjectErr(err, bucket, object)
-		}
-
-		idx++
-		if readErr == io.EOF || readErr == io.ErrUnexpectedEOF {
-			break
-		}
-	}
-
-	// Acquire lock for metadata write.
-	if !opts.NoLock {
-		lk := er.NewNSLock(bucket, object)
-		ctx, err = lk.GetLock(ctx, globalOperationTimeout)
-		if err != nil {
-			return ObjectInfo{}, err
-		}
-		defer lk.Unlock()
-	}
-
-	// Build FileInfo with block references.
-	fi := FileInfo{
-		Volume:  bucket,
-		Name:    object,
-		Size:    totalSize,
-		ModTime: UTCNow(),
-		Blocks:  blockRefs,
-		Erasure: ErasureInfo{
-			Algorithm:    BlockReplication.String(),
-			DataBlocks:   1,
-			ParityBlocks: 0,
-			BlockSize:    blockSize,
-			Index:        1,
-			Distribution: []int{1},
-		},
-	}
-
-	if opts.MTime.IsZero() {
-		fi.ModTime = UTCNow()
-	} else {
-		fi.ModTime = opts.MTime
-	}
-	if opts.Versioned {
-		fi.VersionID = opts.VersionID
-		if fi.VersionID == "" {
-			fi.VersionID = mustGetUUID()
-		}
-	}
-	fi.DataDir = mustGetUUID()
-	fi.Metadata = opts.UserDefined
-	if fi.Metadata["etag"] == "" {
-		fi.Metadata["etag"] = r.MD5CurrentHexString()
-	}
-	if fi.Metadata["content-type"] == "" {
-		fi.Metadata["content-type"] = mimedb.TypeByExtension(path.Ext(object))
-	}
-	fi.AddObjectPart(1, "", totalSize, data.ActualSize())
-
-	// Write metadata to all disks.
-	partsMetadata := make([]FileInfo, len(storageDisks))
-	for i := range partsMetadata {
-		partsMetadata[i] = fi
-	}
-
-	if _, err = writeUniqueFileInfo(ctx, storageDisks, bucket, object, partsMetadata, writeQuorum); err != nil {
-		return ObjectInfo{}, toObjectErr(err, bucket, object)
-	}
-
-	return fi.ToObjectInfo(bucket, object), nil
 }
 
 // putObject wrapper for erasureObjects PutObject
@@ -814,22 +614,7 @@ func (er erasureObjects) putObject(ctx context.Context, bucket string, object st
 
 	storageDisks := er.getDisks()
 
-	parityDrives := len(storageDisks) / 2
-	if !opts.MaxParity {
-		// Get parity and data drive count based on storage class metadata
-		parityDrives = globalStorageClass.GetParityForSC(opts.UserDefined[xhttp.AmzStorageClass])
-		if parityDrives <= 0 {
-			parityDrives = er.defaultParityCount
-		}
-	}
-	dataDrives := len(storageDisks) - parityDrives
-
-	// We now know the number of blocks this object needs for data and parity.
-	// writeQuorum is dataBlocks + 1
-	writeQuorum := dataDrives
-	if dataDrives == parityDrives {
-		writeQuorum++
-	}
+	parityDrives, dataDrives, writeQuorum := er.objectGeometry(opts)
 
 	// Validate input data size and it can never be less than zero.
 	if data.Size() < -1 {
@@ -1087,13 +872,8 @@ func (er erasureObjects) DeleteObjects(ctx context.Context, bucket string, objec
 	storageDisks := er.getDisks()
 
 	for i := range objects {
-		// Assume (N/2 + 1) quorums for all objects
-		// this is a theoretical assumption such that
-		// for delete's we do not need to honor storage
-		// class for objects which have reduced quorum
-		// storage class only needs to be honored for
-		// Read() requests alone which we already do.
-		writeQuorums[i] = getWriteQuorum(len(storageDisks))
+		// Use metadata write quorum for deletes, independent of storage class.
+		writeQuorums[i] = er.metaWriteQuorum(len(storageDisks))
 	}
 
 	versions := make([]FileInfo, len(objects))
@@ -1109,11 +889,9 @@ func (er erasureObjects) DeleteObjects(ctx context.Context, bucket string, objec
 			}
 			if opts.Versioned || opts.VersionSuspended {
 				versions[i] = FileInfo{
-					Name:                          objects[i].ObjectName,
-					ModTime:                       modTime,
-					Deleted:                       true, // delete marker
-					DeleteMarkerReplicationStatus: objects[i].DeleteMarkerReplicationStatus,
-					VersionPurgeStatus:            objects[i].VersionPurgeStatus,
+					Name:    objects[i].ObjectName,
+					ModTime: modTime,
+					Deleted: true, // delete marker
 				}
 				if opts.Versioned {
 					versions[i].VersionID = uuid
@@ -1122,10 +900,8 @@ func (er erasureObjects) DeleteObjects(ctx context.Context, bucket string, objec
 			}
 		}
 		versions[i] = FileInfo{
-			Name:                          objects[i].ObjectName,
-			VersionID:                     objects[i].VersionID,
-			DeleteMarkerReplicationStatus: objects[i].DeleteMarkerReplicationStatus,
-			VersionPurgeStatus:            objects[i].VersionPurgeStatus,
+			Name:      objects[i].ObjectName,
+			VersionID: objects[i].VersionID,
 		}
 	}
 
@@ -1171,25 +947,23 @@ func (er erasureObjects) DeleteObjects(ctx context.Context, bucket string, objec
 
 		if errs[objIndex] == nil {
 			ObjectPathUpdated(pathJoin(bucket, objects[objIndex].ObjectName))
+			if !opts.Versioned && !opts.VersionSuspended && objects[objIndex].VersionID == "" {
+				er.tombstone(ctx, bucket, objects[objIndex].ObjectName, UTCNow())
+			}
 		}
 
 		if versions[objIndex].Deleted {
 			dobjects[objIndex] = DeletedObject{
-				DeleteMarker:                  versions[objIndex].Deleted,
-				DeleteMarkerVersionID:         versions[objIndex].VersionID,
-				DeleteMarkerMTime:             DeleteMarkerMTime{versions[objIndex].ModTime},
-				DeleteMarkerReplicationStatus: versions[objIndex].DeleteMarkerReplicationStatus,
-				ObjectName:                    versions[objIndex].Name,
-				VersionPurgeStatus:            versions[objIndex].VersionPurgeStatus,
-				PurgeTransitioned:             objects[objIndex].PurgeTransitioned,
+				DeleteMarker:          versions[objIndex].Deleted,
+				DeleteMarkerVersionID: versions[objIndex].VersionID,
+				ObjectName:            versions[objIndex].Name,
+				PurgeTransitioned:     objects[objIndex].PurgeTransitioned,
 			}
 		} else {
 			dobjects[objIndex] = DeletedObject{
-				ObjectName:                    versions[objIndex].Name,
-				VersionID:                     versions[objIndex].VersionID,
-				VersionPurgeStatus:            versions[objIndex].VersionPurgeStatus,
-				DeleteMarkerReplicationStatus: versions[objIndex].DeleteMarkerReplicationStatus,
-				PurgeTransitioned:             objects[objIndex].PurgeTransitioned,
+				ObjectName:        versions[objIndex].Name,
+				VersionID:         versions[objIndex].VersionID,
+				PurgeTransitioned: objects[objIndex].PurgeTransitioned,
 			}
 		}
 	}
@@ -1213,24 +987,15 @@ func (er erasureObjects) DeleteObjects(ctx context.Context, bucket string, objec
 	return dobjects, errs
 }
 
-// DeleteObject - deletes an object, this call doesn't necessary reply
-// any error as it is not necessary for the handler to reply back a
-// response to the client request.
+// DeleteObject removes an object version or writes a delete marker.
 func (er erasureObjects) DeleteObject(ctx context.Context, bucket, object string, opts ObjectOptions) (objInfo ObjectInfo, err error) {
-	versionFound := true
-	objInfo = ObjectInfo{VersionID: opts.VersionID} // version id needed in Delete API response.
+	objInfo = ObjectInfo{VersionID: opts.VersionID} // version ID for delete response
 	goi, gerr := er.GetObjectInfo(ctx, bucket, object, opts)
 	if gerr != nil && goi.Name == "" {
-		switch gerr.(type) {
-		case InsufficientReadQuorum:
+		if _, ok := gerr.(InsufficientReadQuorum); ok {
 			return objInfo, InsufficientWriteQuorum{}
 		}
-		// For delete marker replication, versionID being replicated will not exist on disk
-		if opts.DeleteMarker {
-			versionFound = false
-		} else {
-			return objInfo, gerr
-		}
+		return objInfo, gerr
 	}
 	// Acquire a write lock before deleting the object.
 	lk := er.NewNSLock(bucket, object)
@@ -1242,78 +1007,46 @@ func (er erasureObjects) DeleteObject(ctx context.Context, bucket, object string
 
 	storageDisks := er.getDisks()
 	writeQuorum := len(storageDisks)/2 + 1
-	var markDelete bool
-	// Determine whether to mark object deleted for replication
-	if goi.VersionID != "" {
-		markDelete = true
+	if er.replica {
+		writeQuorum = placement.WriteQuorum(len(storageDisks))
 	}
-
-	// Default deleteMarker to true if object is under versioning
-	deleteMarker := opts.Versioned
-
-	if opts.VersionID != "" {
-		// case where replica version needs to be deleted on target cluster
-		if versionFound && opts.DeleteMarkerReplicationStatus == replication.Replica.String() {
-			markDelete = false
-		}
-		if opts.VersionPurgeStatus.Empty() && opts.DeleteMarkerReplicationStatus == "" {
-			markDelete = false
-		}
-		if opts.VersionPurgeStatus == Complete {
-			markDelete = false
-		}
-		// Determine if the version represents an object delete
-		// deleteMarker = true
-		if versionFound && !goi.DeleteMarker { // implies a versioned delete of object
-			deleteMarker = false
-		}
-	}
-
 	modTime := opts.MTime
 	if opts.MTime.IsZero() {
 		modTime = UTCNow()
 	}
-	if markDelete {
-		if opts.Versioned || opts.VersionSuspended {
-			fi := FileInfo{
-				Name:                          object,
-				Deleted:                       deleteMarker,
-				MarkDeleted:                   markDelete,
-				ModTime:                       modTime,
-				DeleteMarkerReplicationStatus: opts.DeleteMarkerReplicationStatus,
-				VersionPurgeStatus:            opts.VersionPurgeStatus,
-			}
-			if opts.Versioned {
-				fi.VersionID = mustGetUUID()
-				if opts.VersionID != "" {
-					fi.VersionID = opts.VersionID
-				}
-			}
-			fi.TransitionStatus = opts.TransitionStatus
 
-			// Versioning suspended means we add `null`
-			// version as delete marker
-			// Add delete marker, since we don't have any version specified explicitly.
-			// Or if a particular version id needs to be replicated.
-			if err = er.deleteObjectVersion(ctx, bucket, object, writeQuorum, fi, opts.DeleteMarker); err != nil {
-				return objInfo, toObjectErr(err, bucket, object)
-			}
-			return fi.ToObjectInfo(bucket, object), nil
+	// Add a delete marker if no version ID was specified.
+	if opts.VersionID == "" && (opts.Versioned || opts.VersionSuspended) {
+		fi := FileInfo{
+			Name:             object,
+			Deleted:          true,
+			ModTime:          modTime,
+			TransitionStatus: opts.TransitionStatus,
 		}
+		// Suspended versioning uses an empty ID to replace the null version.
+		if opts.Versioned {
+			fi.VersionID = mustGetUUID()
+		}
+		if err = er.deleteObjectVersion(ctx, bucket, object, writeQuorum, fi, false); err != nil {
+			return objInfo, toObjectErr(err, bucket, object)
+		}
+		if anyOffline(storageDisks) {
+			er.addPartial(bucket, object, fi.VersionID)
+		}
+		return fi.ToObjectInfo(bucket, object), nil
 	}
 
 	// Delete the object version on all disks.
 	if err = er.deleteObjectVersion(ctx, bucket, object, writeQuorum, FileInfo{
-		Name:                          object,
-		VersionID:                     opts.VersionID,
-		MarkDeleted:                   markDelete,
-		Deleted:                       deleteMarker,
-		ModTime:                       modTime,
-		DeleteMarkerReplicationStatus: opts.DeleteMarkerReplicationStatus,
-		VersionPurgeStatus:            opts.VersionPurgeStatus,
-		TransitionStatus:              opts.TransitionStatus,
-	}, opts.DeleteMarker); err != nil {
+		Name:             object,
+		VersionID:        opts.VersionID,
+		ModTime:          modTime,
+		TransitionStatus: opts.TransitionStatus,
+	}, false); err != nil {
 		return objInfo, toObjectErr(err, bucket, object)
+	}
+	if !opts.Versioned && !opts.VersionSuspended && opts.VersionID == "" {
+		er.tombstone(ctx, bucket, object, modTime)
 	}
 
 	for _, disk := range storageDisks {
@@ -1325,11 +1058,9 @@ func (er erasureObjects) DeleteObject(ctx context.Context, bucket, object string
 	}
 
 	return ObjectInfo{
-		Bucket:             bucket,
-		Name:               object,
-		VersionID:          opts.VersionID,
-		VersionPurgeStatus: opts.VersionPurgeStatus,
-		ReplicationStatus:  replication.StatusType(opts.DeleteMarkerReplicationStatus),
+		Bucket:    bucket,
+		Name:      object,
+		VersionID: opts.VersionID,
 	}, nil
 }
 
@@ -1464,7 +1195,7 @@ func (er erasureObjects) updateObjectMeta(ctx context.Context, bucket, object st
 	// Wait for all the routines.
 	mErrs := g.Wait()
 
-	return reduceWriteQuorumErrs(ctx, mErrs, objectOpIgnoredErrs, getWriteQuorum(len(disks)))
+	return reduceWriteQuorumErrs(ctx, mErrs, objectOpIgnoredErrs, er.metaWriteQuorum(len(disks)))
 }
 
 // DeleteObjectTags - delete object tags from an existing object

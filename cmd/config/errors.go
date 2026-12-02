@@ -282,10 +282,4 @@ Example 1:
 		"",
 		"Refer to https://obstor.net/docs/obstor-kms-quickstart-guide for setting up SSE",
 	)
-
-	ErrInvalidReplicationWorkersValue = newErrFn(
-		"Invalid value for replication workers",
-		"",
-		"OBSTOR_API_REPLICATION_WORKERS: should be > 0",
-	)
 )

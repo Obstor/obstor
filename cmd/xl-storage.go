@@ -33,6 +33,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"encoding/json"
@@ -428,16 +429,24 @@ func (s *xlStorage) NSScanner(ctx context.Context, cache dataUsageCache) (dataUs
 
 		var totalSize int64
 
+		// With replicas, count usage only on the disk holding shard 1.
+		// Skip objects with only delete markers since they have no shard index.
+		counted, decided := true, atomic.LoadUint32(&replicasInUse) == 0
 		sizeS := sizeSummary{}
 		for _, version := range fivs.Versions {
+			if !decided && !version.Deleted {
+				counted, decided = version.Erasure.Index == 1, true
+			}
 			oi := version.ToObjectInfo(item.bucket, item.objectPath())
 			if objAPI != nil {
 				totalSize += item.applyActions(ctx, objAPI, actionMeta{
 					oi:         oi,
 					bitRotScan: healOpts.Bitrot,
 				})
-				item.healReplication(ctx, objAPI, oi.Clone(), &sizeS)
 			}
+		}
+		if !counted || !decided {
+			return sizeSummary{}, errSkipFile
 		}
 		sizeS.totalSize = totalSize
 		return sizeS, nil
@@ -1056,12 +1065,6 @@ func (s *xlStorage) ReadVersion(ctx context.Context, volume, path, versionID str
 	fi, err = getFileInfo(buf, volume, path, versionID, readData)
 	if err != nil {
 		return fi, err
-	}
-
-	// Block-replicated objects store data in content-addressed blocks,
-	// not in the DataDir. Skip the part-file read.
-	if len(fi.Blocks) > 0 {
-		return fi, nil
 	}
 
 	if readData {
@@ -2192,84 +2195,5 @@ func (s *xlStorage) VerifyFile(ctx context.Context, volume, path string, fi File
 		}
 	}
 
-	return nil
-}
-
-// WriteBlock writes a content-addressed block to disk atomically.
-// Blocks are stored under <diskPath>/blocks/<hash[0:2]>/<hash[2:4]>/<hash>.
-func (s *xlStorage) WriteBlock(ctx context.Context, hash string, data []byte) error {
-	if !isValidBlockHash(hash) {
-		return errInvalidArgument
-	}
-	if err := verifyBlockHash(data, hash); err != nil {
-		return err
-	}
-	blockDir := pathutil.Join(s.diskPath, blockStoragePath(hash))
-	dir := pathutil.Dir(blockDir)
-
-	if err := os.MkdirAll(dir, 0777); err != nil {
-		return err
-	}
-
-	// Check if block already exists (content-addressed dedup).
-	if _, err := os.Stat(blockDir); err == nil {
-		return nil
-	}
-
-	// Atomic write: write to temp, then rename.
-	tmp := blockDir + ".tmp"
-	if err := os.WriteFile(tmp, data, 0666); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, blockDir); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
-}
-
-// ReadBlock reads a content-addressed block from disk.
-func (s *xlStorage) ReadBlock(ctx context.Context, hash string) ([]byte, error) {
-	if !isValidBlockHash(hash) {
-		return nil, errInvalidArgument
-	}
-	blockPath := pathutil.Join(s.diskPath, blockStoragePath(hash))
-	data, err := os.ReadFile(blockPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, errFileNotFound
-		}
-		return nil, err
-	}
-	return data, nil
-}
-
-// HasBlock checks if a content-addressed block exists on disk.
-func (s *xlStorage) HasBlock(ctx context.Context, hash string) (bool, error) {
-	if !isValidBlockHash(hash) {
-		return false, errInvalidArgument
-	}
-	blockPath := pathutil.Join(s.diskPath, blockStoragePath(hash))
-	_, err := os.Stat(blockPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return false, nil
-		}
-		return false, err
-	}
-	return true, nil
-}
-
-// DeleteBlock removes a content-addressed block from disk.
-func (s *xlStorage) DeleteBlock(ctx context.Context, hash string) error {
-	if !isValidBlockHash(hash) {
-		return errInvalidArgument
-	}
-	blockPath := pathutil.Join(s.diskPath, blockStoragePath(hash))
-	err := os.Remove(blockPath)
-	if err != nil && !os.IsNotExist(err) {
-		return err
-	}
 	return nil
 }

@@ -22,7 +22,7 @@ export function Card({
 }) {
   return (
     <section className={`bg-abyss flex min-w-0 flex-col rounded-xl ${className}`}>
-      <header className="flex items-center justify-between gap-3 px-5 pt-5 pb-4">
+      <header className="flex items-center justify-between gap-3 px-5 py-4">
         <h2 className="font-display flex items-center gap-2.5 text-lg font-semibold">
           <span className={`${icon} text-xl text-amber-500`} />
           {title}

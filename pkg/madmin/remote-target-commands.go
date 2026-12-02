@@ -35,15 +35,13 @@ import (
 type ServiceType string
 
 const (
-	// ReplicationService specifies replication service
-	ReplicationService ServiceType = "replication"
 	// ILMService specifies ilm service
 	ILMService ServiceType = "ilm"
 )
 
-// IsValid returns true if ARN type represents replication or ilm
+// IsValid returns true if ARN type is ilm
 func (t ServiceType) IsValid() bool {
-	return t == ReplicationService || t == ILMService
+	return t == ILMService
 }
 
 // ARN is a struct to define arn.
@@ -99,8 +97,6 @@ type BucketTarget struct {
 	Type                ServiceType       `json:"type"`
 	Region              string            `json:"omitempty"`
 	Label               string            `json:"label,omitempty"`
-	BandwidthLimit      int64             `json:"bandwidthlimit,omitempty"`
-	ReplicationSync     bool              `json:"replicationSync"`
 	HealthCheckDuration time.Duration     `json:"healthCheckDuration,omitempty"`
 }
 
@@ -118,8 +114,6 @@ func (t *BucketTarget) Clone() BucketTarget {
 		Type:                t.Type,
 		Region:              t.Region,
 		Label:               t.Label,
-		BandwidthLimit:      t.BandwidthLimit,
-		ReplicationSync:     t.ReplicationSync,
 		HealthCheckDuration: t.HealthCheckDuration,
 	}
 }

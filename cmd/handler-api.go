@@ -37,8 +37,7 @@ type apiConfig struct {
 	extendListLife   time.Duration
 	corsAllowOrigins []string
 	// Total drives per erasure set across pools.
-	totalDriveCount    int
-	replicationWorkers int
+	totalDriveCount int
 }
 
 func (t *apiConfig) init(cfg api.Config, setDriveCounts []int) {
@@ -81,11 +80,6 @@ func (t *apiConfig) init(cfg api.Config, setDriveCounts []int) {
 	t.requestsDeadline = cfg.RequestsDeadline
 	t.listQuorum = cfg.GetListQuorum()
 	t.extendListLife = cfg.ExtendListLife
-	if globalReplicationPool != nil &&
-		cfg.ReplicationWorkers != t.replicationWorkers {
-		globalReplicationPool.Resize(cfg.ReplicationWorkers)
-	}
-	t.replicationWorkers = cfg.ReplicationWorkers
 }
 
 func (t *apiConfig) getListQuorum() int {
@@ -169,11 +163,4 @@ func maxClients(f http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 	}
-}
-
-func (t *apiConfig) getReplicationWorkers() int {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-
-	return t.replicationWorkers
 }

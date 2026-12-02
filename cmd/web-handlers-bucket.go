@@ -7,34 +7,42 @@ import (
 	"net/http"
 	"sort"
 
+	"github.com/obstor/obstor/cmd/logger"
 	"github.com/obstor/obstor/pkg/bucket/versioning"
 	iampolicy "github.com/obstor/obstor/pkg/iam/policy"
 	"github.com/obstor/obstor/pkg/madmin"
+	"github.com/obstor/obstor/pkg/placement"
 	"github.com/obstor/obstor/pkg/rpc/json2"
 )
 
 // BucketFeaturesRep - settings supported by server mode
 type BucketFeaturesRep struct {
-	UIVersion      string `json:"uiVersion"`
-	Versioning     bool   `json:"versioning"`
-	ObjectLock     bool   `json:"objectLock"`
-	Quota          bool   `json:"quota"`
-	Encryption     bool   `json:"encryption"`
-	AutoEncryption bool   `json:"autoEncryption"`
-	Tags           bool   `json:"tags"`
-	Backend        bool   `json:"backend"`
+	UIVersion          string `json:"uiVersion"`
+	Versioning         bool   `json:"versioning"`
+	ObjectLock         bool   `json:"objectLock"`
+	Quota              bool   `json:"quota"`
+	Encryption         bool   `json:"encryption"`
+	AutoEncryption     bool   `json:"autoEncryption"`
+	Tags               bool   `json:"tags"`
+	Backend            bool   `json:"backend"`
+	Replication        bool   `json:"replication"`
+	ReplicationDefault string `json:"replicationDefault"`
+	Regions            int    `json:"regions"`
 }
 
 // Match metadata and SSE gates so console offers supported controls
 func bucketFeatures() BucketFeaturesRep {
 	return BucketFeaturesRep{
-		Versioning:     globalIsErasure,
-		ObjectLock:     globalIsErasure,
-		Quota:          !globalIsBackend,
-		Encryption:     !globalIsBackend && GlobalKMS != nil,
-		AutoEncryption: globalAutoEncryption,
-		Tags:           !globalIsBackend, // NAS stores tags but cannot read them
-		Backend:        globalIsBackend,
+		Versioning:         globalIsErasure,
+		ObjectLock:         globalIsErasure,
+		Quota:              !globalIsBackend,
+		Encryption:         !globalIsBackend && GlobalKMS != nil,
+		AutoEncryption:     globalAutoEncryption,
+		Tags:               !globalIsBackend, // NAS stores tags but cannot read them
+		Backend:            globalIsBackend,
+		Replication:        globalIsErasure,
+		ReplicationDefault: globalReplicationPolicy.String(),
+		Regions:            max(1, len(globalReplicationTopology)),
 	}
 }
 
@@ -71,12 +79,13 @@ type WebTag struct {
 
 // GetBucketConfigRep - nil fields were unreadable
 type GetBucketConfigRep struct {
-	UIVersion  string          `json:"uiVersion"`
-	Versioning *string         `json:"versioning"`
-	ObjectLock *bool           `json:"objectLock"`
-	Quota      *WebBucketQuota `json:"quota"`
-	Encryption *bool           `json:"encryption"`
-	Tags       []WebTag        `json:"tags"`
+	UIVersion   string          `json:"uiVersion"`
+	Versioning  *string         `json:"versioning"`
+	ObjectLock  *bool           `json:"objectLock"`
+	Quota       *WebBucketQuota `json:"quota"`
+	Encryption  *bool           `json:"encryption"`
+	Tags        []WebTag        `json:"tags"`
+	Replication *string         `json:"replication"`
 }
 
 // Authenticate once, admin actions use empty bucket as admin API does
@@ -126,8 +135,9 @@ func (web *webAPIHandlers) GetBucketConfig(r *http.Request, args *GetBucketConfi
 	canQuota := allowed(iampolicy.GetBucketQuotaAdminAction, "")
 	canSSE := allowed(iampolicy.GetBucketEncryptionAction, bucket)
 	canTags := allowed(iampolicy.GetBucketTaggingAction, bucket)
+	canReplication := allowed(iampolicy.ConfigUpdateAdminAction, "")
 	// No readable fields, return before revealing bucket existence
-	if !canVersioning && !canLock && !canQuota && !canSSE && !canTags {
+	if !canVersioning && !canLock && !canQuota && !canSSE && !canTags && !canReplication {
 		return nil
 	}
 	if isReservedOrInvalidBucket(bucket, false) {
@@ -162,6 +172,13 @@ func (web *webAPIHandlers) GetBucketConfig(r *http.Request, args *GetBucketConfi
 			return toJSONError(ctx, err, bucket)
 		}
 		reply.Quota = &WebBucketQuota{Type: q.Type, Bytes: q.Quota}
+	}
+	if canReplication {
+		override := ""
+		if p, ok := globalBucketMetadataSys.replicaPolicy(bucket); ok {
+			override = p.String()
+		}
+		reply.Replication = &override
 	}
 	if canSSE {
 		_, err := globalBucketSSEConfigSys.Get(bucket)
@@ -265,6 +282,49 @@ func (web *webAPIHandlers) SetBucketQuota(r *http.Request, args *SetBucketQuotaA
 	if err := globalBucketMetadataSys.Update(args.BucketName, bucketQuotaConfigFile, configData); err != nil {
 		return toJSONError(ctx, err, args.BucketName)
 	}
+	reply.UIVersion = Version
+	return nil
+}
+
+type SetBucketReplicationArgs struct {
+	BucketName string `json:"bucketName"`
+	Policy     string `json:"policy"`
+}
+
+// SetBucketReplication - Moves objects in background
+func (web *webAPIHandlers) SetBucketReplication(r *http.Request, args *SetBucketReplicationArgs, reply *WebGenericRep) error {
+	ctx := newWebContext(r, args, "WebSetBucketReplication")
+	objectAPI := web.ObjectAPI()
+	if objectAPI == nil {
+		return toJSONError(ctx, errServerNotInitialized)
+	}
+	if _, err := webAdminAuth(r, iampolicy.ConfigUpdateAdminAction); err != nil {
+		return toJSONError(ctx, err)
+	}
+	passWebActivityGate(r)
+	if isReservedOrInvalidBucket(args.BucketName, false) {
+		return toJSONError(ctx, errInvalidBucketName, args.BucketName)
+	}
+	if !globalIsErasure {
+		return toJSONError(ctx, NotImplemented{})
+	}
+	if _, err := objectAPI.GetBucketInfo(ctx, args.BucketName); err != nil {
+		return toJSONError(ctx, err, args.BucketName)
+	}
+	var configData []byte
+	if args.Policy != "" {
+		p, err := placement.ParsePolicy(args.Policy)
+		if err != nil {
+			return &json2.Error{Message: err.Error()}
+		}
+		configData = []byte(p.String())
+	}
+	if err := globalBucketMetadataSys.Update(args.BucketName, bucketReplicaPolicyFile, configData); err != nil {
+		return toJSONError(ctx, err, args.BucketName)
+	}
+	go func() {
+		logger.LogIf(GlobalContext, rebalanceReplicas(GlobalContext, objectAPI, args.BucketName))
+	}()
 	reply.UIVersion = Version
 	return nil
 }

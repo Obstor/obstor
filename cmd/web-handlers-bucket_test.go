@@ -132,7 +132,7 @@ func testBucketFeaturesWebHandler(obj ObjectLayer, instanceType string, t TestEr
 	if err := rootWebRPC(t, router, "BucketFeatures", &WebGenericArgs{}, &rep); err != nil {
 		t.Fatalf("%s: %v", instanceType, err)
 	}
-	want := BucketFeaturesRep{UIVersion: Version, Versioning: erasure, ObjectLock: erasure, Quota: true, Tags: true}
+	want := BucketFeaturesRep{UIVersion: Version, Versioning: erasure, ObjectLock: erasure, Quota: true, Tags: true, Replication: erasure, ReplicationDefault: "off", Regions: 1}
 	if rep != want {
 		t.Fatalf("%s: features = %+v, want %+v", instanceType, rep, want)
 	}
@@ -149,7 +149,7 @@ func TestBucketFeaturesBackend(t *testing.T) {
 	defer useTestKMS(t)()
 	globalIsBackend, globalAutoEncryption = true, true
 
-	want := BucketFeaturesRep{AutoEncryption: true, Backend: true}
+	want := BucketFeaturesRep{AutoEncryption: true, Backend: true, ReplicationDefault: "off", Regions: 1}
 	if got := bucketFeatures(); got != want {
 		t.Fatalf("backend features = %+v, want %+v", got, want)
 	}

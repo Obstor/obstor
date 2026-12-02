@@ -153,6 +153,11 @@ func mustGetHealSequence(ctx context.Context) *healSequence {
 
 // healErasureSet lists and heals all objects in a specific erasure set
 func (er *erasureObjects) healErasureSet(ctx context.Context, buckets []BucketInfo, tracker *healingTracker) error {
+	objAPI := newObjectLayerFn()
+	if objAPI == nil {
+		return errServerNotInitialized
+	}
+
 	bgSeq := mustGetHealSequence(ctx)
 	buckets = append(buckets, BucketInfo{
 		Name: pathJoin(obstorMetaBucket, obstorConfigPrefix),
@@ -228,7 +233,7 @@ func (er *erasureObjects) healErasureSet(ctx context.Context, buckets []BucketIn
 			}
 			waitForLowHTTPReq(globalHealConfig.IOCount, globalHealConfig.Sleep)
 			for _, version := range fivs.Versions {
-				if _, err := er.HealObject(ctx, bucket.Name, version.Name, version.VersionID, madmin.HealOpts{
+				if _, err := objAPI.HealObject(ctx, bucket.Name, version.Name, version.VersionID, madmin.HealOpts{
 					ScanMode: madmin.HealNormalScan, Remove: healDeleteDangling}); err != nil {
 					if !isErrObjectNotFound(err) && !isErrVersionNotFound(err) {
 						// If not deleted, assume they failed.
@@ -302,5 +307,24 @@ func healObject(bucket, object, versionID string, scan madmin.HealScanMode) {
 				ScanMode: scan,
 			},
 		}
+	}
+}
+
+// healAllObjects queues a heal of object version in every bucket.
+func healAllObjects(ctx context.Context) {
+	objAPI := newObjectLayerFn()
+	if objAPI == nil {
+		return
+	}
+	buckets, err := objAPI.ListBuckets(ctx)
+	if err != nil {
+		logger.LogIf(ctx, err)
+		return
+	}
+	for _, bucket := range buckets {
+		logger.LogIf(ctx, objAPI.HealObjects(ctx, bucket.Name, "", madmin.HealOpts{}, func(bucket, object, versionID string) error {
+			healObject(bucket, object, versionID, madmin.HealNormalScan)
+			return nil
+		}))
 	}
 }

@@ -39,17 +39,13 @@ const (
 )
 
 var (
-	errVersioningLocked     = errors.New("an Object Lock configuration is present on this bucket, so the versioning state cannot be changed")
-	errVersioningReplicated = errors.New("a replication configuration is present on this bucket, so the versioning state cannot be changed")
+	errVersioningLocked = errors.New("an Object Lock configuration is present on this bucket, so the versioning state cannot be changed")
 )
 
-// Object lock or replication prevents suspending versioning
+// Object lock prevents suspending versioning
 func checkVersioningSuspend(ctx context.Context, bucket string) error {
 	if rcfg, _ := globalBucketObjectLockSys.Get(bucket); rcfg.LockEnabled {
 		return errVersioningLocked
-	}
-	if _, err := getReplicationConfig(ctx, bucket); err == nil {
-		return errVersioningReplicated
 	}
 	return nil
 }

@@ -400,25 +400,11 @@ func (e BucketQuotaExceeded) Error() string {
 	return "Bucket quota exceeded for bucket: " + e.Bucket
 }
 
-// BucketReplicationConfigNotFound - no bucket replication config found
-type BucketReplicationConfigNotFound GenericError
-
-func (e BucketReplicationConfigNotFound) Error() string {
-	return "The replication configuration was not found: " + e.Bucket
-}
-
 // BucketRemoteDestinationNotFound bucket does not exist.
 type BucketRemoteDestinationNotFound GenericError
 
 func (e BucketRemoteDestinationNotFound) Error() string {
 	return "Destination bucket does not exist: " + e.Bucket
-}
-
-// BucketReplicationDestinationMissingLock bucket does not have object lock enabled.
-type BucketReplicationDestinationMissingLock GenericError
-
-func (e BucketReplicationDestinationMissingLock) Error() string {
-	return "Destination bucket does not have object lock enabled: " + e.Bucket
 }
 
 // BucketRemoteTargetNotFound remote target does not exist.
@@ -463,11 +449,11 @@ func (e BucketRemoteArnInvalid) Error() string {
 	return "Remote ARN has invalid format: " + e.Bucket
 }
 
-// BucketRemoteRemoveDisallowed when replication configuration exists
+// BucketRemoteRemoveDisallowed when a lifecycle rule still uses the target
 type BucketRemoteRemoveDisallowed GenericError
 
 func (e BucketRemoteRemoveDisallowed) Error() string {
-	return "Replication configuration exists with this ARN:" + e.Bucket
+	return "A lifecycle rule uses this ARN:" + e.Bucket
 }
 
 // BucketRemoteTargetNotVersioned remote target does not have versioning enabled.
@@ -475,13 +461,6 @@ type BucketRemoteTargetNotVersioned GenericError
 
 func (e BucketRemoteTargetNotVersioned) Error() string {
 	return "Remote target does not have versioning enabled: " + e.Bucket
-}
-
-// BucketReplicationSourceNotVersioned replication source does not have versioning enabled.
-type BucketReplicationSourceNotVersioned GenericError
-
-func (e BucketReplicationSourceNotVersioned) Error() string {
-	return "Replication source does not have versioning enabled: " + e.Bucket
 }
 
 /// Bucket related errors.

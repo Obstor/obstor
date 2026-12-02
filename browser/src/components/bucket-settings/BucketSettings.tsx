@@ -17,6 +17,7 @@ import { EncryptionPanel } from "./EncryptionPanel";
 import { FeaturesPanel } from "./FeaturesPanel";
 import { LockingPanel } from "./LockingPanel";
 import { QuotaPanel } from "./QuotaPanel";
+import { ReplicationPanel } from "./ReplicationPanel";
 import { initSection, type SectionAction, type SectionState, sectionReducer } from "./reducer";
 import { SaveBar } from "./shared";
 import { AddTagButton, TagsPanel } from "./TagsPanel";
@@ -112,6 +113,15 @@ function SettingsForm({ bucket, load }: { bucket: string; load: BucketConfigLoad
         </Card>
         <Card title="Quota" icon="icon-[tabler--gauge]">
           <QuotaPanel config={draft} onChange={edit} reason={reason("quota")} />
+        </Card>
+        <Card title="Replication" icon="icon-[tabler--world-share]">
+          <ReplicationPanel
+            config={draft}
+            onChange={edit}
+            reason={reason("replication")}
+            clusterDefault={context.features?.replicationDefault ?? "off"}
+            regions={context.features?.regions ?? 1}
+          />
         </Card>
         <Card title="Encryption" icon="icon-[tabler--shield-lock]">
           <EncryptionPanel

@@ -96,34 +96,3 @@ func (e *Erasure) Encode(ctx context.Context, src io.Reader, writers []io.Writer
 	}
 	return total, nil
 }
-
-// WriteBlock writes the same block data to multiple target storage nodes
-// in parallel. It returns nil if at least writeQuorum targets succeed.
-func (br *BlockReplicator) WriteBlock(ctx context.Context, blockHash string, data []byte, targets []StorageAPI, writeQuorum int) error {
-	errs := make([]error, len(targets))
-	var wg sync.WaitGroup
-
-	for i, disk := range targets {
-		if disk == nil {
-			errs[i] = errDiskNotFound
-			continue
-		}
-		wg.Add(1)
-		go func(i int, disk StorageAPI) {
-			defer wg.Done()
-			errs[i] = disk.WriteBlock(ctx, blockHash, data)
-		}(i, disk)
-	}
-	wg.Wait()
-
-	var successes int
-	for _, err := range errs {
-		if err == nil {
-			successes++
-		}
-	}
-	if successes >= writeQuorum {
-		return nil
-	}
-	return reduceWriteQuorumErrs(ctx, errs, objectOpIgnoredErrs, writeQuorum)
-}

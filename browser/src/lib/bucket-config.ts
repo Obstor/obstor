@@ -22,6 +22,7 @@ export interface BucketConfig {
   tags: Tag[];
   s3Enabled: boolean;
   sftpEnabled: boolean;
+  replication: string;
 }
 
 // Settings this server mode can store
@@ -33,6 +34,9 @@ export interface BucketFeatures {
   autoEncryption: boolean;
   tags: boolean;
   backend: boolean;
+  replication: boolean;
+  replicationDefault: string;
+  regions: number;
 }
 
 // Bucket config reply, null for unreadable
@@ -42,6 +46,7 @@ export interface RawBucketConfig {
   quota: { type: string; bytes: number } | null;
   encryption: boolean | null;
   tags: Tag[] | null;
+  replication: string | null;
 }
 
 export type Control =
@@ -51,7 +56,8 @@ export type Control =
   | "quota"
   | "encryption"
   | "tags"
-  | "toggles";
+  | "toggles"
+  | "replication";
 
 // Read permission per control
 export type Readable = Record<Control, boolean>;
@@ -64,6 +70,7 @@ export const ALL_READABLE: Readable = {
   encryption: true,
   tags: true,
   toggles: true,
+  replication: true,
 };
 
 export interface ControlContext {
@@ -79,6 +86,7 @@ export interface ConfigChange {
     | "SetBucketPolicy"
     | "SetBucketVersioning"
     | "SetBucketQuota"
+    | "SetBucketReplication"
     | "SetBucketEncryption"
     | "SetBucketTags"
     | "SetBucketToggles";
@@ -172,6 +180,7 @@ export function createdConfig(objectLock: boolean): BucketConfig {
     tags: [],
     s3Enabled: true,
     sftpEnabled: false,
+    replication: "",
   };
 }
 
@@ -196,6 +205,7 @@ export function parseBucketConfig(
       tags: raw.tags ?? [],
       s3Enabled: toggles?.s3Enabled ?? base.s3Enabled,
       sftpEnabled: toggles?.sftpEnabled ?? base.sftpEnabled,
+      replication: raw.replication ?? "",
     },
     readable: {
       policy: policy !== null,
@@ -205,8 +215,18 @@ export function parseBucketConfig(
       encryption: raw.encryption !== null,
       tags: raw.tags !== null,
       toggles: toggles !== null,
+      replication: raw.replication != null,
     },
   };
+}
+
+// Server cap on copies of one object
+export const MAX_COPIES = 32;
+
+export function replicationValid(policy: string): boolean {
+  if (policy === "" || policy === "off") return true;
+  const m = /^(regions|nodes):(\d+)$/.exec(policy);
+  return m !== null && Number(m[2]) >= 1 && Number(m[2]) <= MAX_COPIES;
 }
 
 const quotaKey = (c: BucketConfig) =>
@@ -239,6 +259,16 @@ export function configChanges(
       label: "Quota",
       rpc: "SetBucketQuota",
       params: { type: next.quotaType, bytes },
+    });
+  }
+  if (next.replication !== loaded.replication) {
+    if (!replicationValid(next.replication)) {
+      return { error: `Replication needs a whole number from 1 to ${MAX_COPIES}.` };
+    }
+    changes.push({
+      label: "Replication",
+      rpc: "SetBucketReplication",
+      params: { policy: next.replication },
     });
   }
   if (next.encryption !== loaded.encryption) {
@@ -363,6 +393,9 @@ export function controlReason(control: Control, ctx: ControlContext): string | n
     case "tags":
       if (!f.tags) return BACKEND;
       return r.tags ? null : needs("s3:GetBucketTagging");
+    case "replication":
+      if (!f.replication) return f.backend ? BACKEND : ERASURE;
+      return r.replication ? null : needs("admin:ConfigUpdate");
     case "toggles":
       // Protocol settings use tag IAM actions
       if (!f.tags) return BACKEND;

@@ -103,24 +103,6 @@ func (sys *BucketTargetSys) SetTarget(ctx context.Context, bucket string, tgt *m
 		}
 		return BucketRemoteConnectionErr{Bucket: tgt.TargetBucket, Err: err}
 	}
-	if tgt.Type == madmin.ReplicationService {
-		if !globalIsErasure {
-			return NotImplemented{Message: "Replication is not implemented in " + getObstorMode()}
-		}
-		if !globalBucketVersioningSys.Enabled(bucket) {
-			return BucketReplicationSourceNotVersioned{Bucket: bucket}
-		}
-		vcfg, err := clnt.GetBucketVersioning(ctx, tgt.TargetBucket)
-		if err != nil {
-			return BucketRemoteConnectionErr{Bucket: tgt.TargetBucket, Err: err}
-		}
-		if vcfg.Status != string(versioning.Enabled) {
-			return BucketRemoteTargetNotVersioned{Bucket: tgt.TargetBucket}
-		}
-		if tgt.ReplicationSync && tgt.BandwidthLimit > 0 {
-			return NotImplemented{Message: "Synchronous replication does not support bandwidth limits"}
-		}
-	}
 	if tgt.Type == madmin.ILMService {
 		if globalBucketVersioningSys.Enabled(bucket) {
 			vcfg, err := clnt.GetBucketVersioning(ctx, tgt.TargetBucket)
@@ -181,18 +163,6 @@ func (sys *BucketTargetSys) RemoveTarget(ctx context.Context, bucket, arnStr str
 	if err != nil {
 		return BucketRemoteArnInvalid{Bucket: bucket}
 	}
-	if arn.Type == madmin.ReplicationService {
-		if !globalIsErasure {
-			return NotImplemented{Message: "Replication is not implemented in " + getObstorMode()}
-		}
-		// Reject removal of remote target if replication configuration is present
-		rcfg, err := getReplicationConfig(ctx, bucket)
-		if err == nil && rcfg.RoleArn == arnStr {
-			if _, ok := sys.arnRemotesMap[arnStr]; ok {
-				return BucketRemoteRemoveDisallowed{Bucket: bucket}
-			}
-		}
-	}
 	if arn.Type == madmin.ILMService {
 		// Reject removal of remote target if lifecycle transition uses this arn
 		config, err := globalBucketMetadataSys.GetLifecycleConfig(bucket)
@@ -227,7 +197,7 @@ func (sys *BucketTargetSys) RemoveTarget(ctx context.Context, bucket, arnStr str
 	return nil
 }
 
-// GetRemoteTargetClient returns obstor-go client for replication target instance
+// GetRemoteTargetClient returns obstor-go client for a remote target instance
 func (sys *BucketTargetSys) GetRemoteTargetClient(ctx context.Context, arn string) *TargetClient {
 	sys.RLock()
 	defer sys.RUnlock()
@@ -357,7 +327,7 @@ func (sys *BucketTargetSys) load(ctx context.Context, buckets []BucketInfo, objA
 var getRemoteTargetInstanceTransport http.RoundTripper
 var getRemoteTargetInstanceTransportOnce sync.Once
 
-// Returns a obstor-go Client configured to access remote host described in replication target config.
+// Returns a obstor-go Client configured to access remote host described in the target config.
 func (sys *BucketTargetSys) getRemoteTargetClient(tcfg *madmin.BucketTarget) (*TargetClient, error) {
 	config := tcfg.Credentials
 	creds := credentials.NewStaticV4(config.AccessKey, config.SecretKey, "")
@@ -382,7 +352,6 @@ func (sys *BucketTargetSys) getRemoteTargetClient(tcfg *madmin.BucketTarget) (*T
 		Client:              api,
 		healthCheckDuration: hcDuration,
 		bucket:              tcfg.TargetBucket,
-		replicateSync:       tcfg.ReplicationSync,
 	}
 	go tc.healthCheck()
 	return tc, nil
@@ -459,11 +428,6 @@ type TargetClient struct {
 	up                  int32
 	healthCheckDuration time.Duration
 	bucket              string // remote bucket target
-	replicateSync       bool
-}
-
-func (tc *TargetClient) isOffline() bool {
-	return atomic.LoadInt32(&tc.up) == 0
 }
 
 func (tc *TargetClient) healthCheck() {

@@ -45,13 +45,13 @@ func main() {
 	if err != nil {
 		log.Fatalln(err)
 	}
-	target := madmin.BucketTarget{Endpoint: "site2:9000", Credentials: creds, TargetBucket: "destbucket", IsSSL: false, Type: madmin.ReplicationArn, BandwidthLimit: 2 * 1024 * 1024}
+	target := madmin.BucketTarget{Endpoint: "site2:9000", Credentials: creds, TargetBucket: "destbucket", IsSSL: false, Type: madmin.ILMService}
 	// Set bucket target
 	arn, err := madmClnt.SetBucketTarget(ctx, "srcbucket", &target)
 	if err != nil {
 		log.Fatalln(err)
 	}
-	fmt.Println("replication target ARN is:", arn)
+	fmt.Println("remote target ARN is:", arn)
 	// List all bucket target(s)
 	target, err = madmClnt.ListBucketTargets(ctx, "srcbucket", "")
 	if err != nil {

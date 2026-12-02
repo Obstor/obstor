@@ -1,256 +1,92 @@
-# Obstor Cluster Deployment Guide
+# Obstor Cluster Deployment and Replication
 
-This guide covers deploying Obstor in a multi-node cluster configuration with block-level replication, node quotas, geo-distribution, and failure recovery.
+This guide covers running one Obstor cluster across several nodes and regions, and choosing how many copies of each object it keeps.
 
-## Cluster Overview
+## How data is stored
 
-Obstor uses **block-level replication** (not erasure coding) for data durability. Each object uploaded to Obstor is:
+A cluster groups its drives into erasure sets of 4 to 16 drives. What happens inside a set depends on the replication policy of the bucket:
 
-1. Split into fixed-size, content-addressed blocks (SHA-256 hashed).
-2. Replicated **N** times across drives and nodes in the cluster.
-
-The default replication factor is **3** - every block is stored on 3 independent drives/nodes. Obstor uses **quorum-based writes and reads** to ensure consistency:
-
-- **Write quorum**: A write succeeds only when a majority of replicas acknowledge the write.
-- **Read quorum**: A read succeeds when a majority of replicas return the same block, guaranteeing you always read the latest committed data.
-
-This model provides strong consistency (read-after-write, list-after-write) while tolerating individual drive and node failures.
-
-> **NOTE:** Block-level replication differs from erasure coding. Replication stores full copies of each block, trading storage efficiency for simplicity and faster recovery. For erasure-coded deployments, see [Erasure Code Guide](/docs/erasure).
-
-## Node Quotas
-
-You can set per-node storage capacity limits using the `OBSTOR_NODE_CAPACITY` environment variable. When a node reaches its capacity threshold, Obstor automatically routes new writes to other nodes in the cluster.
-
-```bash
-export OBSTOR_NODE_CAPACITY=10T
-```
-
-Accepted units: `K` (kilobytes), `M` (megabytes), `G` (gigabytes), `T` (terabytes), `P` (petabytes).
-
-Examples:
-
-```bash
-# 10 terabytes per node
-export OBSTOR_NODE_CAPACITY=10T
-
-# 500 gigabytes per node
-export OBSTOR_NODE_CAPACITY=500G
-```
-
-When capacity is reached on a node:
-
-- New write requests are redirected to nodes with available capacity.
-- Existing data on the full node remains accessible for reads.
-- Replication traffic for new objects bypasses the full node.
-
-> **NOTE:** `OBSTOR_NODE_CAPACITY` sets a soft limit. Replication obligations may cause a node to slightly exceed its quota to satisfy write quorum requirements.
-
-## Deploying a 3-Node Cluster
-
-### Prerequisites
-
-- 3 servers (physical or virtual), each with 4 dedicated drives mounted at `/mnt/data1` through `/mnt/data4`.
-- Network connectivity between all nodes on port `9000` (S3 API) and port `9001` (console).
-- Obstor binary installed on all nodes - Obstor Quickstart Guide.
-- System clocks synchronized via NTP (nodes should be within 15 minutes of each other).
-
-### Environment Variables
-
-Set the following environment variables on **all nodes** before starting the server:
-
-| Variable | Description |
-|---|---|
-| `OBSTOR_ROOT_USER` | Admin access key (must be identical on all nodes) |
-| `OBSTOR_ROOT_PASSWORD` | Admin secret key (must be identical on all nodes) |
-| `OBSTOR_ZONE` | Zone label for this node (e.g. `us-east-1`) |
-| `OBSTOR_REPLICATION_FACTOR` | Number of block replicas (default: `3`) |
-| `OBSTOR_BLOCK_SIZE` | Size of each content-addressed block (default: `4M`) |
-| `OBSTOR_NODE_CAPACITY` | Maximum storage per node (e.g. `10T`) |
-| `OBSTOR_CONSISTENCY_MODE` | Consistency level: `consistent`, `degraded`, or `dangerous` (default: `consistent`) |
-
-### Step 1: Start Node 1 (us-east-1)
-
-```bash
-export OBSTOR_ROOT_USER=admin
-export OBSTOR_ROOT_PASSWORD=secret
-export OBSTOR_ZONE=us-east-1
-export OBSTOR_REPLICATION_FACTOR=3
-export OBSTOR_BLOCK_SIZE=4M
-export OBSTOR_NODE_CAPACITY=10T
-export OBSTOR_CONSISTENCY_MODE=consistent
-./obstor server /mnt/data{1...4}
-```
-
-### Step 2: Start Node 2 (eu-west-1)
-
-```bash
-export OBSTOR_ROOT_USER=admin
-export OBSTOR_ROOT_PASSWORD=secret
-export OBSTOR_ZONE=eu-west-1
-export OBSTOR_REPLICATION_FACTOR=3
-export OBSTOR_BLOCK_SIZE=4M
-export OBSTOR_NODE_CAPACITY=10T
-export OBSTOR_CONSISTENCY_MODE=consistent
-./obstor server /mnt/data{1...4}
-```
-
-### Step 3: Start Node 3 (ap-southeast-1)
-
-```bash
-export OBSTOR_ROOT_USER=admin
-export OBSTOR_ROOT_PASSWORD=secret
-export OBSTOR_ZONE=ap-southeast-1
-export OBSTOR_REPLICATION_FACTOR=3
-export OBSTOR_BLOCK_SIZE=4M
-export OBSTOR_NODE_CAPACITY=10T
-export OBSTOR_CONSISTENCY_MODE=consistent
-./obstor server /mnt/data{1...4}
-```
-
-### Distributed Mode (Recommended)
-
-Instead of starting nodes independently, use the distributed mode syntax to connect all nodes into a single cluster. Run this command on **every node**:
-
-```bash
-OBSTOR_ROOT_USER=admin \
-OBSTOR_ROOT_PASSWORD=secret \
-OBSTOR_ZONE=us-east-1 \
-OBSTOR_REPLICATION_FACTOR=3 \
-./obstor server http://node{1...3}/mnt/data{1...4}
-```
-
-> **NOTE:** `{1...3}` uses 3 dots (ellipsis syntax). Using 2 dots `{1..3}` will be interpreted by your shell and will not be passed to Obstor, resulting in incorrect cluster formation.
-
-Set `OBSTOR_ZONE` to the appropriate zone for each node:
-
-| Node | Zone | Drives |
+| Policy | What is stored | Survives |
 |---|---|---|
-| `node1` | `us-east-1` | `/mnt/data1` ... `/mnt/data4` |
-| `node2` | `eu-west-1` | `/mnt/data1` ... `/mnt/data4` |
-| `node3` | `ap-southeast-1` | `/mnt/data1` ... `/mnt/data4` |
+| `off` (default) | The object is erasure coded across every drive of its set. | Loss of up to half the drives of the set. |
+| `regions:N` | N full copies, each in a different region. Which node inside a region holds the copy does not matter. | Loss of N-1 of those regions. |
+| `nodes:N` | N full copies on N different nodes, all in one region. | Loss of N-1 of those nodes. |
 
-This gives you a 3-node, 12-drive cluster with replication factor 3 spread across 3 geographic zones.
+Placement is computed from the object name, so every node agrees on where an object lives without a lookup table. Growing `regions:2` to `regions:3` keeps the two existing copies where they are and adds a third.
 
-## Geo-Distribution
+## Configuration
 
-Obstor is designed for geo-distributed deployments. Each bucket's objects may be spread across multiple nodes and locations based on the replication policy.
+Set these on **every** node. Nodes refuse to join a cluster whose values differ from their own.
 
-### Zone-Aware Replica Placement
+| Variable | Default | Meaning |
+|---|---|---|
+| `OBSTOR_REPLICATION` | `off` | Cluster default policy: `off`, `regions:N` or `nodes:N`, N from 1 to 32. |
+| `OBSTOR_REGIONS` | empty | Which nodes are in which region: `region=host,host;region=host`. Host patterns accept `*` and `?`, and match the endpoint host name, or `host:port` if you include a port. |
 
-The `OBSTOR_ZONE` tag controls how Obstor places block replicas:
+With `OBSTOR_REGIONS` empty the whole cluster is one region. When it is set, every node must match a pattern or the server refuses to start.
 
-- Obstor **always** attempts to spread replicas across different zones for maximum durability.
-- With replication factor 3 and 3 zones, each block replica is placed in a **different zone**.
-- At least **2 copies** of every block are guaranteed to exist in different zones, even if zone imbalance occurs.
+A bucket can override the cluster default in the console under Bucket settings | Replication. A CDN bucket can run `regions:10` while a logs bucket in the same cluster runs `regions:1`. Changing a bucket policy, or restarting the cluster with a new `OBSTOR_REPLICATION`, moves the affected objects in the background; objects stay readable while they move. `nodes:N` picks a region that has at least N nodes.
 
-```
-Object: report.pdf (3 blocks)
-├── Block A (SHA-256: 8f14e4...)
-│   ├── Replica 1 → node1 (us-east-1)
-│   ├── Replica 2 → node2 (eu-west-1)
-│   └── Replica 3 → node3 (ap-southeast-1)
-├── Block B (SHA-256: 2c624b...)
-│   ├── Replica 1 → node2 (eu-west-1)
-│   ├── Replica 2 → node3 (ap-southeast-1)
-│   └── Replica 3 → node1 (us-east-1)
-└── Block C (SHA-256: 9a3b7f...)
-    ├── Replica 1 → node3 (ap-southeast-1)
-    ├── Replica 2 → node1 (us-east-1)
-    └── Replica 3 → node2 (eu-west-1)
-```
+## Deploying a 3-node, 2-region cluster
 
-### Benefits
+Two nodes in `us-east-1`, one in `eu-west-1`, two drives each, one copy of every object in each region:
 
-- **Disaster recovery**: A full zone outage does not cause data loss.
-- **Read locality**: Clients can be routed to the nearest zone for lower latency reads.
-- **Regulatory compliance**: Zone tags can align with data residency requirements.
-
-> **NOTE:** Cross-zone replication incurs network transfer costs. Place nodes in the same region for lower latency, or across regions for maximum durability.
-
-## Recovering from Failures
-
-### Single Drive Failure
-
-Data survives on remaining drives. Obstor detects the missing blocks and initiates automatic re-replication from surviving copies.
-
-**Recovery steps:**
-
-1. Replace the failed drive.
-2. Mount the new drive at the same path (e.g. `/mnt/data2`).
-3. Restart the Obstor server on the affected node.
-
-```bash
-# After replacing /mnt/data2 on node1
-./obstor server http://node{1...3}/mnt/data{1...4}
-```
-
-Obstor detects the empty drive, identifies missing blocks by comparing with the cluster manifest, and re-replicates them from surviving copies on other drives/nodes.
-
-### Single Node Failure
-
-As long as **read quorum** is met, reads continue to succeed. With replication factor 3, read quorum is 2 - so the cluster tolerates 1 node being completely offline.
-
-**Recovery steps:**
-
-1. Replace or repair the failed node.
-2. Start Obstor with fresh drives on the replacement node.
-3. Obstor automatically syncs missing blocks from the remaining nodes.
-
-```bash
-# On the replacement node3
+```sh
 export OBSTOR_ROOT_USER=admin
-export OBSTOR_ROOT_PASSWORD=secret
-export OBSTOR_ZONE=ap-southeast-1
-./obstor server http://node{1...3}/mnt/data{1...4}
+export OBSTOR_ROOT_PASSWORD=change-this-secret
+export OBSTOR_REPLICATION=regions:2
+export OBSTOR_REGIONS="us-east-1=use1-a.example.net,use1-b.example.net;eu-west-1=euw1-a.example.net"
+
+obstor server \
+  http://use1-a.example.net/mnt/data{1...2} \
+  http://use1-b.example.net/mnt/data{1...2} \
+  http://euw1-a.example.net/mnt/data{1...2}
 ```
 
-The cluster detects the fresh node and begins background re-replication to restore the target replication factor.
+Run the same command with the same environment on all three nodes. Every node must reach every other node on the server port, and clocks must be synchronized.
 
-### Consistency Modes
+Every erasure set should contain drives from each region you want copies in. List the same number of drives per node and the same number of nodes per region and this holds. If a set spans fewer regions than the policy asks for, the server logs a warning at startup and puts the extra copies on other nodes of the regions it has.
 
-Obstor provides three consistency modes controlled by `OBSTOR_CONSISTENCY_MODE`:
+## Kubernetes
 
-| Mode | Read Quorum | Write Quorum | Description |
-|---|---|---|---|
-| `consistent` (default) | N/2 + 1 | N/2 + 1 | Full quorum for both reads and writes. Strongest consistency guarantees. |
-| `degraded` | 1 | N/2 + 1 | Reads succeed from a single replica; writes still require quorum. Use when read availability is prioritized over strict consistency. |
-| `dangerous` | 1 | 1 | Single-copy reads and writes. **Risk of data loss and stale reads.** Only use for non-critical data or testing. |
+A replicated deployment is **one** Obstor cluster stretched over your regions, not one cluster per region. Each pod needs a DNS name that every other pod can resolve and reach, across clusters. Multi-cluster services (MCS API, Submariner, Cilium Cluster Mesh, or a service mesh with a flat network) all provide this.
 
-### Quorum Math
+Give every pod the same environment. With one StatefulSet per region, named after the region, a glob per region is enough:
 
-With replication factor **N = 3**:
+```yaml
+env:
+  - name: OBSTOR_REPLICATION
+    value: "regions:2"
+  - name: OBSTOR_REGIONS
+    value: "us-east-1=obstor-use1-*;eu-west-1=obstor-euw1-*;ap-south-1=obstor-aps1-*"
+args:
+  - server
+  - http://obstor-use1-{0...3}.obstor.use1.svc.clusterset.local/data{1...2}
+  - http://obstor-euw1-{0...3}.obstor.euw1.svc.clusterset.local/data{1...2}
+  - http://obstor-aps1-{0...3}.obstor.aps1.svc.clusterset.local/data{1...2}
+```
 
-| Operation | Formula | Value |
-|---|---|---|
-| Read quorum | N/2 + 1 | **2** |
-| Write quorum | N/2 + 1 | **2** |
+With the operator, set the same two variables in the tenant `env` list and create one pool per region.
 
-This means:
+Point each point of presence at the pods of its own region. Any node serves any object: it reads its own copy when it has one, and otherwise reads from a node that does.
 
-- **Writes** succeed when at least **2 of 3** replicas acknowledge the write.
-- **Reads** succeed when at least **2 of 3** replicas return consistent data.
-- The cluster tolerates **1** simultaneous node/drive failure without data loss or unavailability (in `consistent` mode).
+## Availability
 
-With replication factor **N = 5**:
+- A write succeeds when half of the copies, rounded up, are on disk: 1 of 2, 2 of 3, 2 of 4. Copies that were unreachable are written when their node returns.
+- A read needs one copy.
+- Independently of copies, every request takes a cluster lock. Reads need half of the nodes reachable, writes need more than half. A cluster with two equal regions therefore stays readable but turns read-only while one region is down. Run three or more regions, with `regions:2` if two copies are enough, to keep accepting writes through a region outage.
+- Bucket settings, users and policies are always erasure coded across the full set, whatever the bucket policy says.
 
-| Operation | Formula | Value |
-|---|---|---|
-| Read quorum | N/2 + 1 | **3** |
-| Write quorum | N/2 + 1 | **3** |
+## Recovery
 
-> **NOTE:** Increasing the replication factor improves fault tolerance but increases storage usage linearly. A replication factor of 3 is recommended for most production deployments.
+A node started with a different `OBSTOR_REPLICATION` or `OBSTOR_REGIONS` than its peers never initializes its storage: it logs `incorrect configuration` and forwards S3 requests to a healthy peer until the setting is fixed.
 
-## Configuration Reference
+A copy that fails its checksum on read is skipped, the request is served from another copy, and the bad copy is rewritten. Copies that are never read are checked only when bitrot scanning is enabled (`heal bitrotscan=on`).
 
-| Environment Variable | Default | Description |
-|---|---|---|
-| `OBSTOR_ROOT_USER` | *(required)* | Admin access key. Must be identical across all nodes in the cluster. |
-| `OBSTOR_ROOT_PASSWORD` | *(required)* | Admin secret key. Must be identical across all nodes in the cluster. |
-| `OBSTOR_ZONE` | `""` | Zone label for replica placement (e.g. `us-east-1`). Controls geo-distribution of block replicas. |
-| `OBSTOR_REPLICATION_FACTOR` | `3` | Number of copies stored for each block. Minimum: `1`, recommended: `3`. |
-| `OBSTOR_BLOCK_SIZE` | `4M` | Size of each content-addressed block. Accepts `K`, `M`, `G` suffixes. Larger blocks reduce metadata overhead; smaller blocks improve deduplication. |
-| `OBSTOR_NODE_CAPACITY` | `""` (unlimited) | Maximum storage capacity per node. Accepts `K`, `M`, `G`, `T`, `P` suffixes. When reached, new writes are routed to other nodes. |
-| `OBSTOR_CONSISTENCY_MODE` | `consistent` | Consistency level: `consistent` (full quorum), `degraded` (relaxed reads), `dangerous` (single-copy I/O). |
-| `OBSTOR_DOMAIN` | `""` | Domain name for virtual-host-style bucket access. |
-| `OBSTOR_REGION_NAME` | `""` | Region label for the server location (e.g. `us-west-rack2`). |
+A node that comes back, or a replaced drive, is filled by the same healing process that erasure-coded data uses: the scanner and the heal queue find objects with a missing copy and write it. No manual step is needed.
+
+## Limits
+
+- Changing a bucket from a replicated policy to `off` leaves existing objects as full copies. They stay readable. Upload them again to erasure code them.
+- An object deleted while one of its copies is unreachable is finished when that node returns. If every node holding the delete record goes down before then, the object is visible again until they are back.
+- While objects of a versioned bucket are moving after a policy change, a version listing can be incomplete. Every version stays readable by id.

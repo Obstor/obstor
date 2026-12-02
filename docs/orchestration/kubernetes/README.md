@@ -10,6 +10,10 @@ There are multiple options to deploy Obstor on Kubernetes:
 
 - Helm Chart: Obstor Helm Chart offers customizable and easy Obstor deployment with a single command.
 
+## Multi-region deployments
+
+To keep copies of each object in more than one region, run one cluster across your regions and set `OBSTOR_REPLICATION` and `OBSTOR_REGIONS` on every pod. See [Cluster Deployment and Replication](/docs/deployment/cluster#kubernetes).
+
 ## Monitoring Obstor in Kubernetes
 
 Obstor server exposes un-authenticated liveness endpoints so Kubernetes can natively identify unhealthy Obstor containers. Obstor also exposes Prometheus compatible data on a different endpoint to enable Prometheus users to natively monitor their Obstor deployments.

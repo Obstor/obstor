@@ -63,6 +63,11 @@ var rejectedAPIs = []rejectedAPI{
 		queries: []string{"cors", ""},
 	},
 	{
+		api:     "replication",
+		methods: []string{http.MethodGet, http.MethodPut, http.MethodDelete},
+		queries: []string{"replication", ""},
+	},
+	{
 		api:     "metrics",
 		methods: []string{http.MethodGet, http.MethodPut, http.MethodDelete},
 		queries: []string{"metrics", ""},
@@ -272,9 +277,6 @@ func RegisterAPIRouter(router *mux.Router) {
 		// GetBucketObjectLockConfig
 		router.Methods(http.MethodGet).HandlerFunc(
 			obstor.CollectAPIStats("getbucketobjectlockconfiguration", obstor.MaxClients(obstor.HTTPTraceAll(api.GetBucketObjectLockConfigHandler)))).Queries("object-lock", "")
-		// GetBucketReplicationConfig
-		router.Methods(http.MethodGet).HandlerFunc(
-			obstor.CollectAPIStats("getbucketreplicationconfiguration", obstor.MaxClients(obstor.HTTPTraceAll(api.GetBucketReplicationConfigHandler)))).Queries("replication", "")
 		// GetBucketVersioning
 		router.Methods(http.MethodGet).HandlerFunc(
 			obstor.CollectAPIStats("getbucketversioning", obstor.MaxClients(obstor.HTTPTraceAll(api.GetBucketVersioningHandler)))).Queries("versioning", "")
@@ -335,9 +337,6 @@ func RegisterAPIRouter(router *mux.Router) {
 		// PutBucketLifecycle
 		router.Methods(http.MethodPut).HandlerFunc(
 			obstor.CollectAPIStats("putbucketlifecycle", obstor.MaxClients(obstor.HTTPTraceAll(api.PutBucketLifecycleHandler)))).Queries("lifecycle", "")
-		// PutBucketReplicationConfig
-		router.Methods(http.MethodPut).HandlerFunc(
-			obstor.CollectAPIStats("putbucketreplicationconfiguration", obstor.MaxClients(obstor.HTTPTraceAll(api.PutBucketReplicationConfigHandler)))).Queries("replication", "")
 		// PutBucketEncryption
 		router.Methods(http.MethodPut).HandlerFunc(
 			obstor.CollectAPIStats("putbucketencryption", obstor.MaxClients(obstor.HTTPTraceAll(api.PutBucketEncryptionHandler)))).Queries("encryption", "")
@@ -373,9 +372,6 @@ func RegisterAPIRouter(router *mux.Router) {
 		// DeleteBucketPolicy
 		router.Methods(http.MethodDelete).HandlerFunc(
 			obstor.CollectAPIStats("deletebucketpolicy", obstor.MaxClients(obstor.HTTPTraceAll(api.DeleteBucketPolicyHandler)))).Queries("policy", "")
-		// DeleteBucketReplication
-		router.Methods(http.MethodDelete).HandlerFunc(
-			obstor.CollectAPIStats("deletebucketreplicationconfiguration", obstor.MaxClients(obstor.HTTPTraceAll(api.DeleteBucketReplicationConfigHandler)))).Queries("replication", "")
 		// DeleteBucketLifecycle
 		router.Methods(http.MethodDelete).HandlerFunc(
 			obstor.CollectAPIStats("deletebucketlifecycle", obstor.MaxClients(obstor.HTTPTraceAll(api.DeleteBucketLifecycleHandler)))).Queries("lifecycle", "")
@@ -385,11 +381,6 @@ func RegisterAPIRouter(router *mux.Router) {
 		// DeleteBucket
 		router.Methods(http.MethodDelete).HandlerFunc(
 			obstor.CollectAPIStats("deletebucket", obstor.MaxClients(obstor.HTTPTraceAll(api.DeleteBucketHandler))))
-		// Obstor extension API for replication.
-		//
-		// GetBucketReplicationMetrics
-		router.Methods(http.MethodGet).HandlerFunc(
-			obstor.CollectAPIStats("getbucketreplicationmetrics", obstor.MaxClients(obstor.HTTPTraceAll(api.GetBucketReplicationMetricsHandler)))).Queries("replication-metrics", "")
 
 		// S3 ListObjectsV1 (Legacy)
 		router.Methods(http.MethodGet).HandlerFunc(

@@ -25,7 +25,6 @@ import (
 // Name - event type enum.
 // Refer http://docs.aws.amazon.com/AmazonS3/latest/dev/NotificationHowTo.html#notification-how-to-event-types-and-destinations
 // for most basic values we have since extend this and its not really much applicable other than a reference point.
-// "s3:Replication:OperationCompletedReplication" is a Obstor extension.
 type Name int
 
 // Values of event Name
@@ -49,12 +48,6 @@ const (
 	ObjectRemovedDeleteMarkerCreated
 	BucketCreated
 	BucketRemoved
-	ObjectReplicationAll
-	ObjectReplicationFailed
-	ObjectReplicationComplete
-	ObjectReplicationMissedThreshold
-	ObjectReplicationReplicatedAfterThreshold
-	ObjectReplicationNotTracked
 	ObjectRestorePostInitiated
 	ObjectRestorePostCompleted
 	ObjectRestorePostAll
@@ -86,14 +79,6 @@ func (name Name) Expand() []Name {
 		return []Name{
 			ObjectRemovedDelete,
 			ObjectRemovedDeleteMarkerCreated,
-		}
-	case ObjectReplicationAll:
-		return []Name{
-			ObjectReplicationFailed,
-			ObjectReplicationComplete,
-			ObjectReplicationNotTracked,
-			ObjectReplicationMissedThreshold,
-			ObjectReplicationReplicatedAfterThreshold,
 		}
 	case ObjectRestorePostAll:
 		return []Name{
@@ -151,18 +136,6 @@ func (name Name) String() string {
 		return "s3:ObjectRemoved:Delete"
 	case ObjectRemovedDeleteMarkerCreated:
 		return "s3:ObjectRemoved:DeleteMarkerCreated"
-	case ObjectReplicationAll:
-		return "s3:Replication:*"
-	case ObjectReplicationFailed:
-		return "s3:Replication:OperationFailedReplication"
-	case ObjectReplicationComplete:
-		return "s3:Replication:OperationCompletedReplication"
-	case ObjectReplicationNotTracked:
-		return "s3:Replication:OperationNotTracked"
-	case ObjectReplicationMissedThreshold:
-		return "s3:Replication:OperationMissedThreshold"
-	case ObjectReplicationReplicatedAfterThreshold:
-		return "s3:Replication:OperationReplicatedAfterThreshold"
 	case ObjectRestorePostInitiated:
 		return "s3:ObjectRestore:Post"
 	case ObjectRestorePostCompleted:
@@ -261,18 +234,6 @@ func ParseName(s string) (Name, error) {
 		return ObjectRemovedDelete, nil
 	case "s3:ObjectRemoved:DeleteMarkerCreated":
 		return ObjectRemovedDeleteMarkerCreated, nil
-	case "s3:Replication:*":
-		return ObjectReplicationAll, nil
-	case "s3:Replication:OperationFailedReplication":
-		return ObjectReplicationFailed, nil
-	case "s3:Replication:OperationCompletedReplication":
-		return ObjectReplicationComplete, nil
-	case "s3:Replication:OperationMissedThreshold":
-		return ObjectReplicationMissedThreshold, nil
-	case "s3:Replication:OperationReplicatedAfterThreshold":
-		return ObjectReplicationReplicatedAfterThreshold, nil
-	case "s3:Replication:OperationNotTracked":
-		return ObjectReplicationNotTracked, nil
 	case "s3:ObjectRestore:*":
 		return ObjectRestorePostAll, nil
 	case "s3:ObjectRestore:Post":

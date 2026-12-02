@@ -25,25 +25,17 @@ import (
 	"github.com/obstor/obstor/pkg/madmin"
 )
 
-// commonTime returns a maximally occurring time from a list of time.
+// commonTime returns most frequent modtime and its matching data dir.
 func commonTime(modTimes []time.Time, dataDirs []string) (modTime time.Time, dataDir string) {
 	var maxima int // Counter for remembering max occurrence of elements.
 
 	timeOccurenceMap := make(map[int64]int, len(modTimes))
-	dataDirOccurenceMap := make(map[string]int, len(dataDirs))
 	// Ignore the uuid sentinel and count the rest.
 	for _, time := range modTimes {
 		if time.Equal(timeSentinel) {
 			continue
 		}
 		timeOccurenceMap[time.UnixNano()]++
-	}
-
-	for _, dataDir := range dataDirs {
-		if dataDir == "" {
-			continue
-		}
-		dataDirOccurenceMap[dataDir]++
 	}
 
 	// Find the common cardinality from previously collected
@@ -56,8 +48,13 @@ func commonTime(modTimes []time.Time, dataDirs []string) (modTime time.Time, dat
 		}
 	}
 
-	// Find the common cardinality from the previously collected
-	// occurrences of elements.
+	// Match modtimes to avoid pairing stale data dirs with newer delete markers.
+	dataDirOccurenceMap := make(map[string]int, len(dataDirs))
+	for i, dataDir := range dataDirs {
+		if dataDir != "" && modTimes[i].Equal(modTime) {
+			dataDirOccurenceMap[dataDir]++
+		}
+	}
 	var dmaxima int
 	for ddataDir, count := range dataDirOccurenceMap {
 		if count > dmaxima {
@@ -66,7 +63,6 @@ func commonTime(modTimes []time.Time, dataDirs []string) (modTime time.Time, dat
 		}
 	}
 
-	// Return the collected common uuid.
 	return modTime, dataDir
 }
 
@@ -150,10 +146,17 @@ func listOnlineDisks(disks []StorageAPI, partsMetadata []FileInfo, errs []error)
 	return onlineDisks, modTime, dataDir
 }
 
-// Returns the latest updated FileInfo files and error in case of failure.
+// getLatestFileInfo returns metadata that meets read quorum.
 func getLatestFileInfo(ctx context.Context, partsMetadata []FileInfo, errs []error) (FileInfo, error) {
-	// There should be atleast half correct entries, if not return failure
-	if reducedErr := reduceReadQuorumErrs(ctx, errs, objectOpIgnoredErrs, len(partsMetadata)/2); reducedErr != nil {
+	// Require half of all metadata entries by default.
+	quorum := len(partsMetadata) / 2
+	for i := range partsMetadata {
+		if errs[i] == nil && partsMetadata[i].Erasure.DataBlocks == 1 {
+			quorum = 1 // one replica meets read quorum
+			break
+		}
+	}
+	if reducedErr := reduceReadQuorumErrs(ctx, errs, objectOpIgnoredErrs, quorum); reducedErr != nil {
 		return FileInfo{}, reducedErr
 	}
 
@@ -182,7 +185,7 @@ func getLatestFileInfo(ctx context.Context, partsMetadata []FileInfo, errs []err
 			count++
 		}
 	}
-	if count < len(partsMetadata)/2 {
+	if count < quorum {
 		return FileInfo{}, errErasureReadQuorum
 	}
 
@@ -200,48 +203,6 @@ func disksWithAllParts(ctx context.Context, onlineDisks []StorageAPI, partsMetad
 	object string, scanMode madmin.HealScanMode) ([]StorageAPI, []error) {
 	availableDisks := make([]StorageAPI, len(onlineDisks))
 	dataErrs := make([]error, len(onlineDisks))
-
-	// Check if this is a block-replicated object.
-	blockReplicated := false
-	for _, meta := range partsMetadata {
-		if meta.IsValid() && len(meta.Blocks) > 0 {
-			blockReplicated = true
-			break
-		}
-	}
-
-	// Block-replicated objects: every disk that has valid metadata is available.
-	// Block data integrity is verified by content-addressing (SHA-256).
-	if blockReplicated {
-		for i, onlineDisk := range onlineDisks {
-			if errs[i] != nil {
-				dataErrs[i] = errs[i]
-				continue
-			}
-			if onlineDisk == nil {
-				dataErrs[i] = errDiskNotFound
-				continue
-			}
-			if !partsMetadata[i].IsValid() {
-				continue
-			}
-			// Verify the first block hash
-			if len(partsMetadata[i].Blocks) > 0 {
-				blk := partsMetadata[i].Blocks[0]
-				data, err := onlineDisk.ReadBlock(GlobalContext, blk.Hash)
-				if err != nil {
-					dataErrs[i] = errFileCorrupt
-					continue
-				}
-				if verifyBlockHash(data, blk.Hash) != nil {
-					dataErrs[i] = errFileCorrupt
-					continue
-				}
-			}
-			availableDisks[i] = onlineDisk
-		}
-		return availableDisks, dataErrs
-	}
 
 	inconsistent := 0
 	for i, meta := range partsMetadata {

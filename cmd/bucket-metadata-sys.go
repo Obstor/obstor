@@ -31,10 +31,10 @@ import (
 	"github.com/obstor/obstor/pkg/bucket/lifecycle"
 	objectlock "github.com/obstor/obstor/pkg/bucket/object/lock"
 	"github.com/obstor/obstor/pkg/bucket/policy"
-	"github.com/obstor/obstor/pkg/bucket/replication"
 	"github.com/obstor/obstor/pkg/bucket/versioning"
 	"github.com/obstor/obstor/pkg/event"
 	"github.com/obstor/obstor/pkg/madmin"
+	"github.com/obstor/obstor/pkg/placement"
 	"github.com/obstor/obstor/pkg/sync/errgroup"
 )
 
@@ -51,7 +51,6 @@ func (sys *BucketMetadataSys) Remove(bucket string) {
 	}
 	sys.Lock()
 	delete(sys.metadataMap, bucket)
-	globalBucketMonitor.DeleteBucket(bucket)
 	sys.Unlock()
 }
 
@@ -136,6 +135,8 @@ func (sys *BucketMetadataSys) Update(bucket string, configFile string, configDat
 		meta.ProtocolConfigJSON = configData
 	case bucketQuotaConfigFile:
 		meta.QuotaConfigJSON = configData
+	case bucketReplicaPolicyFile:
+		meta.ReplicaPolicy = string(configData)
 	case objectLockConfig:
 		if !globalIsErasure && !globalIsDistErasure {
 			return NotImplemented{}
@@ -146,11 +147,6 @@ func (sys *BucketMetadataSys) Update(bucket string, configFile string, configDat
 			return NotImplemented{}
 		}
 		meta.VersioningConfigXML = configData
-	case bucketReplicationConfig:
-		if !globalIsErasure && !globalIsDistErasure {
-			return NotImplemented{}
-		}
-		meta.ReplicationConfigXML = configData
 	case bucketTargetsFile:
 		meta.BucketTargetsConfigJSON, meta.BucketTargetsConfigMetaJSON, err = encryptBucketMetadata(meta.Name, configData, crypto.Context{
 			bucket:            meta.Name,
@@ -324,6 +320,15 @@ func (sys *BucketMetadataSys) GetPolicyConfig(bucket string) (*policy.Policy, er
 	return meta.policyConfig, nil
 }
 
+// replicaPolicy returns the bucket's replication override, if it has one.
+func (sys *BucketMetadataSys) replicaPolicy(bucket string) (placement.Policy, bool) {
+	meta, err := sys.Get(bucket)
+	if err != nil || meta.replicaPolicy == nil {
+		return placement.Policy{}, false
+	}
+	return *meta.replicaPolicy, true
+}
+
 // GetQuotaConfig returns configured bucket quota
 // The returned object may not be modified.
 func (sys *BucketMetadataSys) GetQuotaConfig(bucket string) (*madmin.BucketQuota, error) {
@@ -332,23 +337,6 @@ func (sys *BucketMetadataSys) GetQuotaConfig(bucket string) (*madmin.BucketQuota
 		return nil, err
 	}
 	return meta.quotaConfig, nil
-}
-
-// GetReplicationConfig returns configured bucket replication config
-// The returned object may not be modified.
-func (sys *BucketMetadataSys) GetReplicationConfig(ctx context.Context, bucket string) (*replication.Config, error) {
-	meta, err := sys.GetConfig(bucket)
-	if err != nil {
-		if errors.Is(err, errConfigNotFound) {
-			return nil, BucketReplicationConfigNotFound{Bucket: bucket}
-		}
-		return nil, err
-	}
-
-	if meta.replicationConfig == nil {
-		return nil, BucketReplicationConfigNotFound{Bucket: bucket}
-	}
-	return meta.replicationConfig, nil
 }
 
 // GetBucketTargetsConfig returns configured bucket targets for this bucket

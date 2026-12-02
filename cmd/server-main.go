@@ -39,7 +39,6 @@ import (
 	"github.com/obstor/obstor/cmd/logger"
 	"github.com/obstor/obstor/cmd/rest"
 	"github.com/obstor/obstor/pkg/auth"
-	"github.com/obstor/obstor/pkg/bucket/bandwidth"
 	"github.com/obstor/obstor/pkg/certs"
 	"github.com/obstor/obstor/pkg/color"
 	"github.com/obstor/obstor/pkg/env"
@@ -227,9 +226,6 @@ func newAllSubsystems() {
 		globalBucketMetadataSys.Reset()
 	}
 
-	// Create the bucket bandwidth monitor
-	globalBucketMonitor = bandwidth.NewMonitor(GlobalServiceDoneCh)
-
 	// Create a new config system.
 	globalConfigSys = NewConfigSys()
 
@@ -258,7 +254,7 @@ func newAllSubsystems() {
 		globalBucketVersioningSys.Reset()
 	}
 
-	// Create new bucket replication subsytem
+	// Create remote target system used by lifecycle transition
 	globalBucketTargetSys = NewBucketTargetSys()
 
 	// Create the capacity history store
@@ -416,6 +412,7 @@ func initAllSubsystems(ctx context.Context, newObject ObjectLayer) (err error) {
 	}
 
 	// Initialize bucket metadata sub-system.
+	initReplicasInUse(ctx, newObject)
 	_ = globalBucketMetadataSys.Init(ctx, buckets, newObject)
 
 	// Initialize notification system.
@@ -536,7 +533,7 @@ func serverMain(ctx *cli.Context) {
 		globalFrontendHTTPServer = frontendServer
 	}
 
-	if globalIsDistErasure && globalEndpoints.FirstLocal() {
+	if globalIsDistErasure {
 		for {
 			// Additionally in distributed setup, validate the setup and configuration.
 			err := verifyServerSystemConfig(GlobalContext, globalEndpoints)
@@ -593,9 +590,6 @@ func serverMain(ctx *cli.Context) {
 	}
 	go runHistorySaver(GlobalContext, newObject)
 
-	if globalIsErasure { // to be done after config init
-		initBackgroundReplication(GlobalContext, newObject)
-	}
 	if globalCacheConfig.Enabled {
 		// Initialize the new disk cache objects.
 		var cacheAPI CacheObjectLayer

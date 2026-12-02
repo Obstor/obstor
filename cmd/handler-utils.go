@@ -84,7 +84,6 @@ var supportedHeaders = []string{
 	xhttp.AmzStorageClass,
 	xhttp.AmzObjectTagging,
 	"expires",
-	xhttp.AmzBucketReplicationStatus,
 	// Add more supported headers here.
 }
 
@@ -249,9 +248,6 @@ func extractReqParams(r *http.Request) map[string]string {
 		"principalId":     principalID,
 		"sourceIPAddress": handlers.GetSourceIP(r),
 		// Add more fields here.
-	}
-	if _, ok := r.Header[xhttp.ObstorSourceReplicationRequest]; ok {
-		m[xhttp.ObstorSourceReplicationRequest] = ""
 	}
 	return m
 }

@@ -227,8 +227,9 @@ func (m metaCacheEntries) resolve(r *metadataResolutionParams) (selected *metaCa
 			continue
 		}
 
-		if selected.matches(entry, r.bucket) {
-			continue
+		if fiv.ModTime.After(selFIV.ModTime) {
+			selected = entry
+			selFIV = fiv
 		}
 	}
 

@@ -56,7 +56,6 @@ import (
 	"github.com/obstor/obstor/pkg/bucket/lifecycle"
 	objectlock "github.com/obstor/obstor/pkg/bucket/object/lock"
 	"github.com/obstor/obstor/pkg/bucket/policy"
-	"github.com/obstor/obstor/pkg/bucket/replication"
 	"github.com/obstor/obstor/pkg/etag"
 	"github.com/obstor/obstor/pkg/event"
 	"github.com/obstor/obstor/pkg/handlers"
@@ -1042,10 +1041,7 @@ func (web *webAPIHandlers) RemoveObject(r *http.Request, args *RemoveObjectArgs,
 		Versioned:        globalBucketVersioningSys.Enabled(args.BucketName),
 		VersionSuspended: globalBucketVersioningSys.Suspended(args.BucketName),
 	}
-	var (
-		err           error
-		replicateSync bool
-	)
+	var err error
 
 	reqParams := extractReqParams(r)
 	reqParams["accessKey"] = claims.GetAccessKey()
@@ -1055,23 +1051,9 @@ next:
 	for _, objectName := range args.Objects {
 		// If not a directory, remove the object.
 		if !HasSuffix(objectName, SlashSeparator) && objectName != "" {
-			var (
-				replicateDel, hasLifecycleConfig bool
-				goi                              ObjectInfo
-				gerr                             error
-			)
+			var goi ObjectInfo
 			if _, err := globalBucketMetadataSys.GetLifecycleConfig(args.BucketName); err == nil {
-				hasLifecycleConfig = true
-			}
-			if hasReplicationRules(ctx, args.BucketName, []ObjectToDelete{{ObjectName: objectName}}) || hasLifecycleConfig {
-				goi, gerr = getObjectInfoFn(ctx, args.BucketName, objectName, opts)
-				if replicateDel, replicateSync = checkReplicateDelete(ctx, args.BucketName, ObjectToDelete{
-					ObjectName: objectName,
-					VersionID:  goi.VersionID,
-				}, goi, gerr); replicateDel {
-					opts.DeleteMarkerReplicationStatus = string(replication.Pending)
-					opts.DeleteMarker = true
-				}
+				goi, _ = getObjectInfoFn(ctx, args.BucketName, objectName, opts)
 			}
 
 			deleteObject := objectAPI.DeleteObject
@@ -1110,20 +1092,6 @@ next:
 				Host:       sourceIP,
 			})
 
-			if replicateDel {
-				dobj := DeletedObjectVersionInfo{
-					DeletedObject: DeletedObject{
-						ObjectName:                    objectName,
-						DeleteMarkerVersionID:         oi.VersionID,
-						DeleteMarkerReplicationStatus: string(oi.ReplicationStatus),
-						DeleteMarkerMTime:             DeleteMarkerMTime{oi.ModTime},
-						DeleteMarker:                  oi.DeleteMarker,
-						VersionPurgeStatus:            oi.VersionPurgeStatus,
-					},
-					Bucket: args.BucketName,
-				}
-				scheduleReplicationDelete(ctx, dobj, objectAPI, replicateSync)
-			}
 			if goi.TransitionStatus == lifecycle.TransitionComplete {
 				deleteTransitionedObject(ctx, objectAPI, args.BucketName, objectName, lifecycle.ObjectOpts{
 					Name:             objectName,
@@ -1159,17 +1127,7 @@ next:
 				if !allowed(iampolicy.DeleteObjectAction, obj.Name) {
 					return toJSONError(ctx, errAccessDenied)
 				}
-				if obj.ReplicationStatus == replication.Replica && !allowed(iampolicy.ReplicateDeleteAction, obj.Name) {
-					return toJSONError(ctx, errAccessDenied)
-				}
-				replicateDel, _ := checkReplicateDelete(ctx, args.BucketName, ObjectToDelete{ObjectName: obj.Name, VersionID: obj.VersionID}, obj, nil)
-				// Since versioned delete is not available on web browser, yet - this is a simple DeleteMarker replication
-				objToDel := ObjectToDelete{ObjectName: obj.Name}
-				if replicateDel {
-					objToDel.DeleteMarkerReplicationStatus = string(replication.Pending)
-				}
-
-				objects = append(objects, objToDel)
+				objects = append(objects, ObjectToDelete{ObjectName: obj.Name})
 				if len(objects) == maxDeleteList {
 					// Delete current batch at request limit
 					break
@@ -1183,11 +1141,7 @@ next:
 
 			// Deletes a list of objects.
 			deletedObjects, errs := deleteObjects(ctx, args.BucketName, objects, opts)
-			for i, derr := range errs {
-				if derr != nil && !isErrObjectNotFound(derr) {
-					deletedObjects[i].DeleteMarkerReplicationStatus = objects[i].DeleteMarkerReplicationStatus
-					deletedObjects[i].VersionPurgeStatus = objects[i].VersionPurgeStatus
-				}
+			for _, derr := range errs {
 				if derr != nil && !isErrObjectNotFound(derr) && !isErrVersionNotFound(derr) {
 					logger.LogIf(ctx, derr)
 					err = derr
@@ -1215,13 +1169,6 @@ next:
 					UserAgent:  r.UserAgent(),
 					Host:       sourceIP,
 				})
-				if dobj.DeleteMarkerReplicationStatus == string(replication.Pending) || dobj.VersionPurgeStatus == Pending {
-					dv := DeletedObjectVersionInfo{
-						DeletedObject: dobj,
-						Bucket:        args.BucketName,
-					}
-					scheduleReplicationDelete(ctx, dv, objectAPI, replicateSync)
-				}
 			}
 		}
 	}
@@ -1445,7 +1392,6 @@ func (web *webAPIHandlers) Upload(w http.ResponseWriter, r *http.Request) {
 
 	retPerms := ErrAccessDenied
 	holdPerms := ErrAccessDenied
-	replPerms := ErrAccessDenied
 	if authErr != nil {
 		if authErr == errNoAuthToken {
 			// Check if anonymous (non-owner) has access to upload objects.
@@ -1501,17 +1447,6 @@ func (web *webAPIHandlers) Upload(w http.ResponseWriter, r *http.Request) {
 			Claims:          claims.Map(),
 		}) {
 			holdPerms = ErrNone
-		}
-		if globalIAMSys.IsAllowed(iampolicy.Args{
-			AccountName:     claims.AccessKey,
-			Action:          iampolicy.GetReplicationConfigurationAction,
-			BucketName:      bucket,
-			ConditionValues: getConditionValues(r, "", claims.AccessKey, claims.Map()),
-			IsOwner:         owner,
-			ObjectName:      "",
-			Claims:          claims.Map(),
-		}) {
-			replPerms = ErrNone
 		}
 	}
 
@@ -1579,10 +1514,6 @@ func (web *webAPIHandlers) Upload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	mustReplicate, sync := mustReplicateWeb(ctx, r, bucket, object, metadata, "", replPerms)
-	if mustReplicate {
-		metadata[xhttp.AmzBucketReplicationStatus] = string(replication.Pending)
-	}
 	pReader = NewPutObjReader(hashReader)
 	// Get backend encryption options
 	opts, err := putOpts(ctx, r, bucket, object, metadata)
@@ -1651,9 +1582,6 @@ func (web *webAPIHandlers) Upload(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set(xhttp.AmzServerSideEncryptionCustomerAlgorithm, r.Header.Get(xhttp.AmzServerSideEncryptionCustomerAlgorithm))
 			w.Header().Set(xhttp.AmzServerSideEncryptionCustomerKeyMD5, r.Header.Get(xhttp.AmzServerSideEncryptionCustomerKeyMD5))
 		}
-	}
-	if mustReplicate {
-		scheduleReplication(ctx, objInfo.Clone(), objectAPI, sync, replication.ObjectReplicationType)
 	}
 
 	reqParams := extractReqParams(r)
@@ -2884,7 +2812,7 @@ func objectLocationEndpoints(ctx context.Context, objectAPI ObjectLayer, bucket,
 	if err != nil {
 		return nil
 	}
-	return z.serverPools[idx].getHashedSet(object).getEndpoints()
+	return z.serverPools[idx].setFor(bucket, object).getEndpoints()
 }
 
 // Get object checksums args.

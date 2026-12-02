@@ -36,12 +36,12 @@ import (
 	"github.com/obstor/obstor/pkg/bucket/lifecycle"
 	objectlock "github.com/obstor/obstor/pkg/bucket/object/lock"
 	"github.com/obstor/obstor/pkg/bucket/policy"
-	"github.com/obstor/obstor/pkg/bucket/replication"
 	"github.com/obstor/obstor/pkg/bucket/versioning"
 	"github.com/obstor/obstor/pkg/event"
 	"github.com/obstor/obstor/pkg/fips"
 	"github.com/obstor/obstor/pkg/kms"
 	"github.com/obstor/obstor/pkg/madmin"
+	"github.com/obstor/obstor/pkg/placement"
 	"github.com/obstor/sio"
 )
 
@@ -50,6 +50,7 @@ const (
 	legacyBucketObjectLockEnabledConfig     = `{"x-amz-bucket-object-lock-enabled":true}`
 
 	bucketProtocolConfigFile = "protocol.json"
+	bucketReplicaPolicyFile  = "replica-policy"
 	bucketMetadataFile       = ".metadata.bin"
 	bucketMetadataFormat     = 1
 	bucketMetadataVersion    = 1
@@ -80,9 +81,9 @@ type BucketMetadata struct {
 	TaggingConfigXML            []byte
 	ProtocolConfigJSON          []byte
 	QuotaConfigJSON             []byte
-	ReplicationConfigXML        []byte
 	BucketTargetsConfigJSON     []byte
 	BucketTargetsConfigMetaJSON []byte
+	ReplicaPolicy               string // "" inherits the cluster default
 
 	// Unexported fields. Must be updated atomically.
 	policyConfig           *policy.Policy
@@ -93,9 +94,9 @@ type BucketMetadata struct {
 	sseConfig              *bucketsse.BucketSSEConfig
 	taggingConfig          *tags.Tags
 	quotaConfig            *madmin.BucketQuota
-	replicationConfig      *replication.Config
 	bucketTargetConfig     *madmin.BucketTargets
 	bucketTargetConfigMeta map[string]string
+	replicaPolicy          *placement.Policy
 }
 
 // newBucketMetadata creates BucketMetadata with the supplied name and Created to Now.
@@ -266,15 +267,6 @@ func (b *BucketMetadata) parseAllConfigs(ctx context.Context, objectAPI ObjectLa
 		b.quotaConfig = &madmin.BucketQuota{}
 	}
 
-	if len(b.ReplicationConfigXML) != 0 {
-		b.replicationConfig, err = replication.ParseConfig(bytes.NewReader(b.ReplicationConfigXML))
-		if err != nil {
-			return err
-		}
-	} else {
-		b.replicationConfig = nil
-	}
-
 	if len(b.BucketTargetsConfigJSON) != 0 {
 		b.bucketTargetConfig, err = parseBucketTargetConfig(b.Name, b.BucketTargetsConfigJSON, b.BucketTargetsConfigMetaJSON)
 		if err != nil {
@@ -282,6 +274,18 @@ func (b *BucketMetadata) parseAllConfigs(ctx context.Context, objectAPI ObjectLa
 		}
 	} else {
 		b.bucketTargetConfig = &madmin.BucketTargets{}
+	}
+
+	b.replicaPolicy = nil
+	if b.ReplicaPolicy != "" {
+		p, err := placement.ParsePolicy(b.ReplicaPolicy)
+		if err != nil {
+			return err
+		}
+		b.replicaPolicy = &p
+		if p.Enabled() {
+			markReplicasInUse()
+		}
 	}
 	return nil
 }
@@ -295,7 +299,6 @@ func (b *BucketMetadata) convertLegacyConfigs(ctx context.Context, objectAPI Obj
 		bucketQuotaConfigFile,
 		bucketSSEConfig,
 		bucketTaggingConfig,
-		bucketReplicationConfig,
 		bucketTargetsFile,
 		objectLockConfig,
 	}
@@ -359,8 +362,6 @@ func (b *BucketMetadata) convertLegacyConfigs(ctx context.Context, objectAPI Obj
 			b.VersioningConfigXML = enabledBucketVersioningConfig
 		case bucketQuotaConfigFile:
 			b.QuotaConfigJSON = configData
-		case bucketReplicationConfig:
-			b.ReplicationConfigXML = configData
 		case bucketTargetsFile:
 			b.BucketTargetsConfigJSON = configData
 		}

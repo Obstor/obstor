@@ -23,7 +23,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/obstor/obstor-go/v7/pkg/encrypt"
@@ -66,10 +65,6 @@ func getDefaultOpts(header http.Header, copySource bool, metadata map[string]str
 	}
 	if crypto.S3.IsRequested(header) || (metadata != nil && crypto.S3.IsEncrypted(metadata)) {
 		opts.ServerSideEncryption = encrypt.NewSSE()
-	}
-	if v, ok := header[xhttp.ObstorSourceProxyRequest]; ok {
-		opts.ProxyHeaderSet = true
-		opts.ProxyRequest = strings.Join(v, "") == "true"
 	}
 	return
 }
@@ -128,23 +123,6 @@ func getOpts(ctx context.Context, r *http.Request, bucket, object string) (Objec
 	}
 	opts.PartNumber = partNumber
 	opts.VersionID = vid
-	delMarker := strings.TrimSpace(r.Header.Get(xhttp.ObstorSourceDeleteMarker))
-	if delMarker != "" {
-		switch delMarker {
-		case "true":
-			opts.DeleteMarker = true
-		case "false":
-		default:
-			err = fmt.Errorf("unable to parse %s, failed with %w", xhttp.ObstorSourceDeleteMarker, fmt.Errorf("deleteMarker should be true or false"))
-			logger.LogIf(ctx, err)
-			return opts, InvalidArgument{
-				Bucket: bucket,
-				Object: object,
-				Err:    err,
-			}
-		}
-
-	}
 	return opts, nil
 }
 
@@ -156,53 +134,7 @@ func delOpts(ctx context.Context, r *http.Request, bucket, object string) (opts 
 	}
 	opts.Versioned = versioned
 	opts.VersionSuspended = globalBucketVersioningSys.Suspended(bucket)
-	delMarker := strings.TrimSpace(r.Header.Get(xhttp.ObstorSourceDeleteMarker))
-	if delMarker != "" {
-		switch delMarker {
-		case "true":
-			opts.DeleteMarker = true
-		case "false":
-		default:
-			err = fmt.Errorf("unable to parse %s, failed with %w", xhttp.ObstorSourceDeleteMarker, fmt.Errorf("deleteMarker should be true or false"))
-			logger.LogIf(ctx, err)
-			return opts, InvalidArgument{
-				Bucket: bucket,
-				Object: object,
-				Err:    err,
-			}
-		}
-	}
-
-	purgeVersion := strings.TrimSpace(r.Header.Get(xhttp.ObstorSourceDeleteMarkerDelete))
-	if purgeVersion != "" {
-		switch purgeVersion {
-		case "true":
-			opts.VersionPurgeStatus = Complete
-		case "false":
-		default:
-			err = fmt.Errorf("unable to parse %s, failed with %w", xhttp.ObstorSourceDeleteMarkerDelete, fmt.Errorf("deleteMarkerPurge should be true or false"))
-			logger.LogIf(ctx, err)
-			return opts, InvalidArgument{
-				Bucket: bucket,
-				Object: object,
-				Err:    err,
-			}
-		}
-	}
-
-	mtime := strings.TrimSpace(r.Header.Get(xhttp.ObstorSourceMTime))
-	if mtime != "" {
-		opts.MTime, err = time.Parse(time.RFC3339Nano, mtime)
-		if err != nil {
-			return opts, InvalidArgument{
-				Bucket: bucket,
-				Object: object,
-				Err:    fmt.Errorf("unable to parse %s, failed with %w", xhttp.ObstorSourceMTime, err),
-			}
-		}
-	} else {
-		opts.MTime = UTCNow()
-	}
+	opts.MTime = UTCNow()
 	return opts, nil
 }
 
@@ -228,25 +160,7 @@ func putOpts(ctx context.Context, r *http.Request, bucket, object string, metada
 			}
 		}
 	}
-	mtimeStr := strings.TrimSpace(r.Header.Get(xhttp.ObstorSourceMTime))
 	mtime := UTCNow()
-	if mtimeStr != "" {
-		mtime, err = time.Parse(time.RFC3339, mtimeStr)
-		if err != nil {
-			return opts, InvalidArgument{
-				Bucket: bucket,
-				Object: object,
-				Err:    fmt.Errorf("unable to parse %s, failed with %w", xhttp.ObstorSourceMTime, err),
-			}
-		}
-	}
-	etag := strings.TrimSpace(r.Header.Get(xhttp.ObstorSourceETag))
-	if etag != "" {
-		if metadata == nil {
-			metadata = make(map[string]string, 1)
-		}
-		metadata["etag"] = etag
-	}
 
 	// In the case of multipart custom format, the metadata needs to be checked in addition to header to see if it
 	// is SSE-S3 encrypted, primarily because S3 protocol does not require SSE-S3 headers in PutObjectPart calls

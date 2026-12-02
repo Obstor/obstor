@@ -20,7 +20,6 @@ package cmd
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"sync"
 	"sync/atomic"
@@ -97,8 +96,7 @@ func (p *parallelReader) preferReaders(prefer []bool) {
 			continue
 		}
 		p.readers[next], p.readers[i] = p.readers[i], p.readers[next]
-		p.readerToBuf[next] = i
-		p.readerToBuf[i] = next
+		p.readerToBuf[next], p.readerToBuf[i] = p.readerToBuf[i], p.readerToBuf[next]
 		next++
 	}
 }
@@ -287,61 +285,4 @@ func (e Erasure) Decode(ctx context.Context, writer io.Writer, readers []io.Read
 	}
 
 	return bytesWritten, derr
-}
-
-// ReadBlock reads a block from the first available source node.
-// It tries each source in order (prefer local disks first) and
-// returns on the first successful read. No reconstruction is needed
-// since every copy is identical.
-func (br *BlockReplicator) ReadBlock(ctx context.Context, blockHash string, sources []StorageAPI) ([]byte, error) {
-	var lastErr error
-	for _, disk := range sources {
-		if disk == nil {
-			continue
-		}
-		data, err := disk.ReadBlock(ctx, blockHash)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		// Verify integrity.
-		if err := verifyBlockHash(data, blockHash); err != nil {
-			lastErr = err
-			continue
-		}
-		return data, nil
-	}
-	if lastErr != nil {
-		return nil, lastErr
-	}
-	return nil, fmt.Errorf("block %s: no available source disks", blockHash)
-}
-
-// HasBlock checks if at least one source has the block.
-func (br *BlockReplicator) HasBlock(ctx context.Context, blockHash string, sources []StorageAPI) bool {
-	for _, disk := range sources {
-		if disk == nil {
-			continue
-		}
-		has, err := disk.HasBlock(ctx, blockHash)
-		if err == nil && has {
-			return true
-		}
-	}
-	return false
-}
-
-// CountBlockCopies returns how many sources have the block.
-func (br *BlockReplicator) CountBlockCopies(ctx context.Context, blockHash string, sources []StorageAPI) int {
-	count := 0
-	for _, disk := range sources {
-		if disk == nil {
-			continue
-		}
-		has, err := disk.HasBlock(ctx, blockHash)
-		if err == nil && has {
-			count++
-		}
-	}
-	return count
 }

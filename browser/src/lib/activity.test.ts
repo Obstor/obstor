@@ -29,8 +29,6 @@ const GO_APIS = [
   "PutBucketObjectLockConfig",
   "PutBucketTagging",
   "DeleteBucketTagging",
-  "PutBucketReplicationConfig",
-  "DeleteBucketReplicationConfig",
   "PutBucketACL",
   "PutBucketEncryption",
   "DeleteBucketEncryption",
@@ -49,6 +47,7 @@ const GO_APIS = [
   "SetBucketToggles",
   "SetBucketVersioning",
   "SetBucketQuota",
+  "SetBucketReplication",
   "SetBucketEncryption",
   "SetBucketTags",
   "AddUser",
@@ -79,7 +78,7 @@ const GO_APIS = [
   "KMSCreateKey",
 ];
 
-assert.equal(GO_APIS.length, 63);
+assert.equal(GO_APIS.length, 62);
 for (const api of GO_APIS) {
   const label = activityLabel(api);
   assert.notEqual(label, api, `${api} has no label`);

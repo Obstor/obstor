@@ -635,7 +635,7 @@ func newBackendHTTPTransport(timeout time.Duration) *http.Transport {
 }
 
 // NewRemoteTargetHTTPTransport returns a new http configuration
-// used while communicating with the remote replication targets.
+// used while communicating with the remote targets.
 func NewRemoteTargetHTTPTransport() *http.Transport {
 	// For more details about various values used here refer
 	// https://golang.org/pkg/net/http/#Transport documentation
@@ -989,4 +989,27 @@ func safeDisplayName(name string) string {
 		}
 		return r
 	}, name)
+}
+
+func equals(k1 string, keys ...string) bool {
+	for _, k2 := range keys {
+		if strings.EqualFold(k1, k2) {
+			return true
+		}
+	}
+	return false
+}
+
+type caseInsensitiveMap map[string]string
+
+func (m caseInsensitiveMap) Lookup(key string) (string, bool) {
+	if len(m) == 0 {
+		return "", false
+	}
+	for _, k := range []string{key, strings.ToLower(key), http.CanonicalHeaderKey(key)} {
+		if v, ok := m[k]; ok {
+			return v, true
+		}
+	}
+	return "", false
 }

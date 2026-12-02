@@ -88,7 +88,6 @@ const (
 	AmzObjectLockRetainUntilDate  = "X-Amz-Object-Lock-Retain-Until-Date"
 	AmzObjectLockLegalHold        = "X-Amz-Object-Lock-Legal-Hold"
 	AmzObjectLockBypassGovernance = "X-Amz-Bypass-Governance-Retention"
-	AmzBucketReplicationStatus    = "X-Amz-Replication-Status"
 	AmzSnowballExtract            = "X-Amz-Meta-Snowball-Auto-Extract"
 
 	// Multipart parts count
@@ -144,32 +143,11 @@ const (
 	// Delete special flag to force delete a bucket
 	ObstorForceDelete = "x-obstor-force-delete"
 
-	// Header indicates if the mtime should be preserved by client
-	ObstorSourceMTime = "x-obstor-source-mtime"
-
-	// Header indicates if the etag should be preserved by client
-	ObstorSourceETag = "x-obstor-source-etag"
-
 	// Writes expected write quorum
 	ObstorWriteQuorum = "x-obstor-write-quorum"
 
 	// Reports number of drives currently healing
 	ObstorHealingDrives = "x-obstor-healing-drives"
-
-	// Header indicates if the delete marker should be preserved by client
-	ObstorSourceDeleteMarker = "x-obstor-source-deletemarker"
-
-	// Header indicates if the delete marker version needs to be purged.
-	ObstorSourceDeleteMarkerDelete = "x-obstor-source-deletemarker-delete"
-
-	// Header indicates permanent delete replication status.
-	ObstorDeleteReplicationStatus = "X-Obstor-Replication-Delete-Status"
-	// Header indicates delete-marker replication status.
-	ObstorDeleteMarkerReplicationStatus = "X-Obstor-Replication-DeleteMarker-Status"
-	// Header indicates if its a GET/HEAD proxy request for active-active replication
-	ObstorSourceProxyRequest = "X-Obstor-Source-Proxy-Request"
-	// Header indicates that this request is a replication request to create a REPLICA
-	ObstorSourceReplicationRequest = "X-Obstor-Source-Replication-Request"
 )
 
 // Common http query params S3 API

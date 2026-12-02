@@ -16,11 +16,6 @@ Various event types supported by Obstor server are
 
 | Supported Replication Event Types                  |
 | :------------                                      |
-| `s3:Replication:OperationFailedReplication`        |
-| `s3:Replication:OperationCompletedReplication`     |
-| `s3:Replication:OperationNotTracked`               |
-| `s3:Replication:OperationMissedThreshold`          |
-| `s3:Replication:OperationReplicatedAfterThreshold` |
 
 | Supported ILM Transition Event Types |
 | :-----                               |

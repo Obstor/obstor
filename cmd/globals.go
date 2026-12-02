@@ -26,7 +26,6 @@ import (
 	"time"
 
 	"github.com/obstor/obstor-go/v7/pkg/set"
-	"github.com/obstor/obstor/pkg/bucket/bandwidth"
 	"github.com/obstor/obstor/pkg/handlers"
 	"github.com/obstor/obstor/pkg/kms"
 
@@ -38,11 +37,11 @@ import (
 	xldap "github.com/obstor/obstor/cmd/config/identity/ldap"
 	"github.com/obstor/obstor/cmd/config/identity/openid"
 	"github.com/obstor/obstor/cmd/config/policy/opa"
-	"github.com/obstor/obstor/cmd/config/replication"
 	"github.com/obstor/obstor/cmd/config/sftp"
 	"github.com/obstor/obstor/cmd/config/storageclass"
 	xhttp "github.com/obstor/obstor/cmd/http"
 	"github.com/obstor/obstor/pkg/auth"
+	"github.com/obstor/obstor/pkg/placement"
 	etcd "go.etcd.io/etcd/client/v3"
 
 	"github.com/obstor/obstor/pkg/certs"
@@ -167,7 +166,6 @@ var (
 	globalEnvTargetList *event.TargetList
 
 	globalBucketMetadataSys *BucketMetadataSys
-	globalBucketMonitor     *bandwidth.Monitor
 	globalPolicySys         *PolicySys
 	globalIAMSys            *IAMSys
 
@@ -315,8 +313,8 @@ var (
 	globalForwarder *handlers.Forwarder
 
 	// Block replication config
-	globalReplicationConfig replication.Config
-	globalIsReplicated      bool
+	globalReplicationPolicy   placement.Policy
+	globalReplicationTopology placement.Topology
 
 	// SFTP server configuration
 	GlobalSFTPConfig sftp.Config

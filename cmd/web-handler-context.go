@@ -359,6 +359,13 @@ func (args *SetBucketQuotaArgs) ToKeyValue() KeyValueMap {
 	return km
 }
 
+// ToKeyValue implementation for SetBucketReplicationArgs
+func (args *SetBucketReplicationArgs) ToKeyValue() KeyValueMap {
+	km := KeyValueMap{}
+	km.SetBucket(args.BucketName)
+	return km
+}
+
 // ToKeyValue implementation for SetBucketEncryptionArgs
 func (args *SetBucketEncryptionArgs) ToKeyValue() KeyValueMap {
 	km := KeyValueMap{}

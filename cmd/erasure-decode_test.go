@@ -395,3 +395,42 @@ func BenchmarkErasureDecode_16_40MB(b *testing.B) {
 	b.Run(" XXXX0000|XXXX0000 ", func(b *testing.B) { benchmarkErasureDecode(8, 8, 4, 4, size, b) })
 	b.Run(" XXXXXXXX|00000000 ", func(b *testing.B) { benchmarkErasureDecode(8, 8, 8, 0, size, b) })
 }
+
+func TestPreferReadersKeepsShardMapping(t *testing.T) {
+	type tagged struct {
+		io.ReaderAt
+		shard int
+	}
+	for _, prefer := range [][]bool{
+		{false, false, true, true, false, false},
+		{true, false, false, false, false, true},
+		{false, true, false, true, false, true},
+		{true, true, true, true, true, true},
+		{false, false, false, false, false, false},
+	} {
+		readers := make([]io.ReaderAt, len(prefer))
+		for i := range readers {
+			readers[i] = tagged{shard: i}
+		}
+		e, err := NewErasure(context.Background(), 3, 3, blockSizeV2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := newParallelReader(readers, e, 0, 1)
+		p.preferReaders(prefer)
+		want := 0
+		for _, ok := range prefer {
+			if ok {
+				want++
+			}
+		}
+		for k, r := range p.readers {
+			if got := r.(tagged).shard; p.readerToBuf[k] != got {
+				t.Fatalf("prefer %v: reader %d is shard %d but maps to buffer %d", prefer, k, got, p.readerToBuf[k])
+			}
+			if k < want && !prefer[r.(tagged).shard] {
+				t.Fatalf("prefer %v: non-preferred shard %d at position %d", prefer, r.(tagged).shard, k)
+			}
+		}
+	}
+}

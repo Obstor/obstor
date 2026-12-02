@@ -25,6 +25,7 @@ import (
 	"os"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/obstor/obstor/cmd/logger"
@@ -53,6 +54,8 @@ type erasureObjects struct {
 
 	setDriveCount      int
 	defaultParityCount int
+	replica            bool
+	replicaDisks       []int
 
 	setIndex  int
 	poolIndex int
@@ -445,6 +448,11 @@ func (er erasureObjects) nsScanner(ctx context.Context, buckets []BucketInfo, bf
 	r := rand.New(rand.NewSource(time.Now().UnixNano()))
 	r.Shuffle(len(disks), func(i, j int) { disks[i], disks[j] = disks[j], disks[i] })
 
+	// With replicas, scan each bucket on every disk and sum usage.
+	replicas := atomic.LoadUint32(&replicasInUse) == 1
+	var sumMu sync.Mutex
+	sums := make(map[string]dataUsageEntry, len(buckets))
+
 	// Start one scanner per disk
 	var wg sync.WaitGroup
 	wg.Add(len(disks))
@@ -452,8 +460,24 @@ func (er erasureObjects) nsScanner(ctx context.Context, buckets []BucketInfo, bf
 		go func(i int) {
 			defer wg.Done()
 			disk := disks[i]
+			diskID, _ := disk.GetDiskID()
 
-			for bucket := range bucketCh {
+			next := func() (BucketInfo, bool) {
+				b, ok := <-bucketCh
+				return b, ok
+			}
+			if replicas {
+				todo := buckets
+				next = func() (b BucketInfo, ok bool) {
+					if len(todo) == 0 {
+						return b, false
+					}
+					b, todo = todo[0], todo[1:]
+					return b, true
+				}
+			}
+
+			for bucket, ok := next(); ok; bucket, ok = next() {
 				select {
 				case <-ctx.Done():
 					return
@@ -462,6 +486,9 @@ func (er erasureObjects) nsScanner(ctx context.Context, buckets []BucketInfo, bf
 
 				// Load cache for bucket
 				cacheName := pathJoin(bucket.Name, dataUsageCacheName)
+				if replicas {
+					cacheName += "." + diskID
+				}
 				cache := dataUsageCache{}
 				logger.LogIf(ctx, cache.load(ctx, er, cacheName))
 				if cache.Info.Name == "" {
@@ -498,10 +525,18 @@ func (er erasureObjects) nsScanner(ctx context.Context, buckets []BucketInfo, bf
 					root = cache.flatten(*r)
 				}
 				t := time.Now()
-				bucketResults <- dataUsageEntryInfo{
-					Name:   cache.Info.Name,
-					Parent: dataUsageRoot,
-					Entry:  root,
+				if replicas {
+					sumMu.Lock()
+					sum := sums[cache.Info.Name]
+					sum.merge(root)
+					sums[cache.Info.Name] = sum
+					sumMu.Unlock()
+				} else {
+					bucketResults <- dataUsageEntryInfo{
+						Name:   cache.Info.Name,
+						Parent: dataUsageRoot,
+						Entry:  root,
+					}
 				}
 				// We want to avoid synchronizing up all writes in case
 				// the results are piled up.
@@ -512,6 +547,9 @@ func (er erasureObjects) nsScanner(ctx context.Context, buckets []BucketInfo, bf
 		}(i)
 	}
 	wg.Wait()
+	for name, sum := range sums {
+		bucketResults <- dataUsageEntryInfo{Name: name, Parent: dataUsageRoot, Entry: sum}
+	}
 	close(bucketResults)
 	saverWg.Wait()
 

@@ -37,7 +37,6 @@ const (
 	apiRemoteTransportDeadline = "remote_transport_deadline"
 	apiListQuorum              = "list_quorum"
 	apiExtendListCacheLife     = "extend_list_cache_life"
-	apiReplicationWorkers      = "replication_workers"
 
 	EnvAPIRequestsMax             = "OBSTOR_API_REQUESTS_MAX"
 	EnvAPIRequestsDeadline        = "OBSTOR_API_REQUESTS_DEADLINE"
@@ -47,7 +46,6 @@ const (
 	EnvAPIListQuorum              = "OBSTOR_API_LIST_QUORUM"
 	EnvAPIExtendListCacheLife     = "OBSTOR_API_EXTEND_LIST_CACHE_LIFE"
 	EnvAPISecureCiphers           = "OBSTOR_API_SECURE_CIPHERS"
-	EnvAPIReplicationWorkers      = "OBSTOR_API_REPLICATION_WORKERS"
 )
 
 // Deprecated key and ENVs
@@ -87,10 +85,6 @@ var (
 			Key:   apiExtendListCacheLife,
 			Value: "0s",
 		},
-		config.KV{
-			Key:   apiReplicationWorkers,
-			Value: "500",
-		},
 	}
 )
 
@@ -103,7 +97,6 @@ type Config struct {
 	RemoteTransportDeadline time.Duration `json:"remote_transport_deadline"`
 	ListQuorum              string        `json:"list_strict_quorum"`
 	ExtendListLife          time.Duration `json:"extend_list_cache_life"`
-	ReplicationWorkers      int           `json:"replication_workers"`
 }
 
 // UnmarshalJSON - Validate SS and RRS parity when unmarshalling JSON.
@@ -181,15 +174,6 @@ func LookupConfig(kvs config.KVS) (cfg Config, err error) {
 		return cfg, err
 	}
 
-	replicationWorkers, err := strconv.Atoi(env.Get(EnvAPIReplicationWorkers, kvs.Get(apiReplicationWorkers)))
-	if err != nil {
-		return cfg, err
-	}
-
-	if replicationWorkers <= 0 {
-		return cfg, config.ErrInvalidReplicationWorkersValue(nil).Msg("Minimum number of replication workers should be 1")
-	}
-
 	return Config{
 		RequestsMax:             requestsMax,
 		RequestsDeadline:        requestsDeadline,
@@ -198,6 +182,5 @@ func LookupConfig(kvs config.KVS) (cfg Config, err error) {
 		RemoteTransportDeadline: remoteTransportDeadline,
 		ListQuorum:              listQuorum,
 		ExtendListLife:          listLife,
-		ReplicationWorkers:      replicationWorkers,
 	}, nil
 }

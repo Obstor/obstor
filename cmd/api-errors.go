@@ -32,7 +32,6 @@ import (
 	"github.com/obstor/obstor/cmd/logger"
 	"github.com/obstor/obstor/pkg/auth"
 	"github.com/obstor/obstor/pkg/bucket/lifecycle"
-	"github.com/obstor/obstor/pkg/bucket/replication"
 
 	objectlock "github.com/obstor/obstor/pkg/bucket/object/lock"
 	"github.com/obstor/obstor/pkg/bucket/policy"
@@ -107,11 +106,9 @@ const (
 	ErrNoSuchBucketSSEConfig
 	ErrNoSuchCORSConfiguration
 	ErrNoSuchWebsiteConfiguration
-	ErrReplicationConfigurationNotFoundError
 	ErrRemoteDestinationNotFoundError
-	ErrReplicationDestinationMissingLock
 	ErrRemoteTargetNotFoundError
-	ErrReplicationRemoteConnectionError
+	ErrRemoteTargetConnectionError
 	ErrBucketRemoteIdenticalToSource
 	ErrBucketRemoteAlreadyExists
 	ErrBucketRemoteLabelInUse
@@ -119,9 +116,6 @@ const (
 	ErrBucketRemoteArnInvalid
 	ErrBucketRemoteRemoveDisallowed
 	ErrRemoteTargetNotVersionedError
-	ErrReplicationSourceNotVersionedError
-	ErrReplicationNeedsVersioningError
-	ErrReplicationBucketNeedsVersioningError
 	ErrObjectRestoreAlreadyInProgress
 	ErrNoSuchKey
 	ErrNoSuchUpload
@@ -830,28 +824,18 @@ var errorCodes = errorCodeMap{
 		Description:    "The specified bucket does not have a website configuration",
 		HTTPStatusCode: http.StatusNotFound,
 	},
-	ErrReplicationConfigurationNotFoundError: {
-		Code:           "ReplicationConfigurationNotFoundError",
-		Description:    "The replication configuration was not found",
-		HTTPStatusCode: http.StatusNotFound,
-	},
 	ErrRemoteDestinationNotFoundError: {
 		Code:           "RemoteDestinationNotFoundError",
 		Description:    "The remote destination bucket does not exist",
 		HTTPStatusCode: http.StatusNotFound,
-	},
-	ErrReplicationDestinationMissingLock: {
-		Code:           "ReplicationDestinationMissingLockError",
-		Description:    "The replication destination bucket does not have object locking enabled",
-		HTTPStatusCode: http.StatusBadRequest,
 	},
 	ErrRemoteTargetNotFoundError: {
 		Code:           "XObstorAdminRemoteTargetNotFoundError",
 		Description:    "The remote target does not exist",
 		HTTPStatusCode: http.StatusNotFound,
 	},
-	ErrReplicationRemoteConnectionError: {
-		Code:           "XObstorAdminReplicationRemoteConnectionError",
+	ErrRemoteTargetConnectionError: {
+		Code:           "XObstorAdminRemoteTargetConnectionError",
 		Description:    "Remote service connection error - please check remote service credentials and target bucket",
 		HTTPStatusCode: http.StatusNotFound,
 	},
@@ -888,21 +872,6 @@ var errorCodes = errorCodeMap{
 	ErrRemoteTargetNotVersionedError: {
 		Code:           "RemoteTargetNotVersionedError",
 		Description:    "The remote target does not have versioning enabled",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrReplicationSourceNotVersionedError: {
-		Code:           "ReplicationSourceNotVersionedError",
-		Description:    "The replication source does not have versioning enabled",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrReplicationNeedsVersioningError: {
-		Code:           "InvalidRequest",
-		Description:    "Versioning must be 'Enabled' on the bucket to apply a replication configuration",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrReplicationBucketNeedsVersioningError: {
-		Code:           "InvalidRequest",
-		Description:    "Versioning must be 'Enabled' on the bucket to add a replication target",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
 	ErrNoSuchObjectLockConfiguration: {
@@ -1945,16 +1914,12 @@ func toAPIErrorCode(ctx context.Context, err error) (apiErr APIErrorCode) {
 		apiErr = ErrObjectLockConfigurationNotFound
 	case BucketQuotaConfigNotFound:
 		apiErr = ErrAdminNoSuchQuotaConfiguration
-	case BucketReplicationConfigNotFound:
-		apiErr = ErrReplicationConfigurationNotFoundError
 	case BucketRemoteDestinationNotFound:
 		apiErr = ErrRemoteDestinationNotFoundError
-	case BucketReplicationDestinationMissingLock:
-		apiErr = ErrReplicationDestinationMissingLock
 	case BucketRemoteTargetNotFound:
 		apiErr = ErrRemoteTargetNotFoundError
 	case BucketRemoteConnectionErr:
-		apiErr = ErrReplicationRemoteConnectionError
+		apiErr = ErrRemoteTargetConnectionError
 	case BucketRemoteAlreadyExists:
 		apiErr = ErrBucketRemoteAlreadyExists
 	case BucketRemoteLabelInUse:
@@ -1967,8 +1932,6 @@ func toAPIErrorCode(ctx context.Context, err error) (apiErr APIErrorCode) {
 		apiErr = ErrBucketRemoteRemoveDisallowed
 	case BucketRemoteTargetNotVersioned:
 		apiErr = ErrRemoteTargetNotVersionedError
-	case BucketReplicationSourceNotVersioned:
-		apiErr = ErrReplicationSourceNotVersionedError
 	case BucketQuotaExceeded:
 		apiErr = ErrAdminBucketQuotaExceeded
 	case *event.ErrInvalidEventName:
@@ -2096,12 +2059,6 @@ func toAPIError(ctx context.Context, err error) APIError {
 		case lifecycle.Error:
 			apiErr = APIError{
 				Code:           "InvalidRequest",
-				Description:    e.Error(),
-				HTTPStatusCode: http.StatusBadRequest,
-			}
-		case replication.Error:
-			apiErr = APIError{
-				Code:           "MalformedXML",
 				Description:    e.Error(),
 				HTTPStatusCode: http.StatusBadRequest,
 			}
