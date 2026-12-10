@@ -279,20 +279,12 @@ export function ObjectTable({
                       <span className="font-mono">..</span>
                     </Link>
                   </td>
-                  <td className="h-9 border-t border-stone-800/70 px-4 font-mono text-[13px] pointer-coarse:h-11">
-                    {NOT_AVAILABLE}
-                  </td>
-                  <td className="hidden h-9 border-t border-stone-800/70 px-4 font-mono text-[13px] md:table-cell pointer-coarse:h-11">
-                    {NOT_AVAILABLE}
-                  </td>
+                  <td className="h-9 border-t border-stone-800/70 px-4 text-[13px] pointer-coarse:h-11" />
+                  <td className="hidden h-9 border-t border-stone-800/70 px-4 text-[13px] md:table-cell pointer-coarse:h-11" />
                   {showLoc && (
-                    <td className="hidden h-9 border-t border-stone-800/70 px-4 font-mono text-[13px] xl:table-cell pointer-coarse:h-11">
-                      {NOT_AVAILABLE}
-                    </td>
+                    <td className="hidden h-9 border-t border-stone-800/70 px-4 text-[13px] xl:table-cell pointer-coarse:h-11" />
                   )}
-                  <td className="h-9 border-t border-stone-800/70 px-4 text-right text-[13px] pointer-coarse:h-11">
-                    <span className="icon-[tabler--chevron-right] hidden align-middle text-lg text-stone-300 md:inline-block" />
-                  </td>
+                  <td className="h-9 border-t border-stone-800/70 px-4 text-[13px] pointer-coarse:h-11" />
                 </tr>
               )}
               {view.rows.map((e) => {
