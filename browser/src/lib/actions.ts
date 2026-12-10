@@ -157,6 +157,15 @@ export interface BucketConfigLoad {
   readable: Readable;
 }
 
+interface BucketLoadError {
+  error: string;
+  code?: string;
+}
+
+function bucketLoadError(err: unknown, fallback: string): BucketLoadError {
+  return { error: msg(err, fallback), code: err instanceof RPCError ? err.code : undefined };
+}
+
 async function readBucketConfig(bucketName: string): Promise<BucketConfigLoad> {
   const [policy, raw, toggles, features] = await rpcSettled([
     rpc<{ policy: string }>("GetBucketPolicy", { bucketName, prefix: "" }),
@@ -164,9 +173,7 @@ async function readBucketConfig(bucketName: string): Promise<BucketConfigLoad> {
     rpc<{ s3Enabled: boolean; sftpEnabled: boolean }>("GetBucketToggles", { bucketName }),
     rpc<BucketFeatures>("BucketFeatures"),
   ]);
-  if (raw.status === "rejected") {
-    throw new Error(msg(raw.reason, "Failed to load bucket settings"));
-  }
+  if (raw.status === "rejected") throw raw.reason;
   const { config, readable } = parseBucketConfig(
     raw.value,
     policy.status === "fulfilled" ? policy.value.policy : null,
@@ -177,11 +184,11 @@ async function readBucketConfig(bucketName: string): Promise<BucketConfigLoad> {
 
 export async function getBucketConfigAction(
   bucketName: string,
-): Promise<BucketConfigLoad | { error: string }> {
+): Promise<BucketConfigLoad | BucketLoadError> {
   try {
     return await readBucketConfig(bucketName);
   } catch (err) {
-    return { error: msg(err, "Failed to load bucket settings") };
+    return bucketLoadError(err, "Failed to load bucket settings");
   }
 }
 
@@ -251,7 +258,7 @@ function buildAccessDraft(
 
 export async function getBucketAccessAction(
   bucketName: string,
-): Promise<BucketAccessLoad | { error: string }> {
+): Promise<BucketAccessLoad | BucketLoadError> {
   try {
     const [{ config, readable }, snap] = await Promise.all([
       readBucketConfig(bucketName),
@@ -263,7 +270,7 @@ export async function getBucketAccessAction(
       iam: !snap.policiesError && !snap.usersError,
     };
   } catch (err) {
-    return { error: msg(err, "Failed to load bucket access") };
+    return bucketLoadError(err, "Failed to load bucket access");
   }
 }
 

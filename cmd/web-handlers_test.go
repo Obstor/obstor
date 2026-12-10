@@ -1334,6 +1334,37 @@ func testListObjectsWebHandler(obj ObjectLayer, instanceType string, t TestErrHa
 	}
 }
 
+func TestWebHandlerListObjectsMissingBucket(t *testing.T) {
+	ExecObjectLayerTest(t, func(obj ObjectLayer, instanceType string, t TestErrHandler) {
+		globalIAMSys.InitStore(obj)
+		router := initTestWebRPCEndPoint(obj)
+		bucket := getRandomBucketName()
+		writer := makeDocIAMUser(t, "listobjectswriter", fmt.Sprintf(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::%s/*"}]}`, bucket))
+		for _, cred := range []auth.Credentials{globalActiveCred, writer} {
+			token, err := getWebRPCToken(router, cred.AccessKey, cred.SecretKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req, err := newTestWebRPCRequest("web.ListObjects", token, ListObjectsArgs{BucketName: bucket})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if code, message := webRPCError(t, rec); code != "NoSuchBucket" {
+				t.Errorf("%s: ListObjects for %s returned code %q (%s), want NoSuchBucket", instanceType, cred.AccessKey, code, message)
+			}
+		}
+		if err := obj.MakeBucketWithLocation(context.Background(), bucket, BucketOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		var reply ListObjectsRep
+		if err := userWebRPC(t, router, writer.AccessKey, writer.SecretKey, "ListObjects", ListObjectsArgs{BucketName: bucket}, &reply); err != nil || !reply.Writable || len(reply.Objects) != 0 {
+			t.Fatalf("%s: write-only listing = %+v, %v; want writable empty list", instanceType, reply, err)
+		}
+	})
+}
+
 // Wrapper for calling RemoveObject Web Handler
 func TestWebHandlerRemoveObject(t *testing.T) {
 	ExecObjectLayerTest(t, testRemoveObjectWebHandler)

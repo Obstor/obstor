@@ -829,6 +829,7 @@ func (web *webAPIHandlers) ListObjects(r *http.Request, args *ListObjectsArgs, r
 	}
 
 	// For authenticated users apply IAM policy.
+	writeOnly := false
 	if authErr == nil {
 		// Set prefix value for "s3:prefix" policy conditionals.
 		r.Header.Set("prefix", args.Prefix)
@@ -856,19 +857,21 @@ func (web *webAPIHandlers) ListObjects(r *http.Request, args *ListObjectsArgs, r
 		})
 
 		reply.Writable = writable
-		if !readable {
-			// Error out if anonymous user (non-owner) has no access to download or upload objects
-			if !writable {
-				return errAccessDenied
-			}
-			// return empty object list if access is write only
-			return nil
+		if !readable && !writable {
+			return errAccessDenied
 		}
+		writeOnly = !readable
 	}
 
 	// Check if bucket is a reserved bucket name or invalid.
 	if isReservedOrInvalidBucket(args.BucketName, false) {
 		return toJSONError(ctx, errInvalidBucketName, args.BucketName)
+	}
+	if writeOnly {
+		if _, err := objectAPI.GetBucketInfo(ctx, args.BucketName); err != nil {
+			return toJSONError(ctx, err, args.BucketName)
+		}
+		return nil
 	}
 
 	nextMarker := ""
@@ -879,6 +882,10 @@ func (web *webAPIHandlers) ListObjects(r *http.Request, args *ListObjectsArgs, r
 		// values to be '-1'
 		lo, err := listObjects(ctx, args.BucketName, args.Prefix, nextMarker, SlashSeparator, 1000)
 		if err != nil {
+			var missing BucketNotFound
+			if errors.As(err, &missing) {
+				return toJSONError(ctx, missing, args.BucketName)
+			}
 			return &json2.Error{Message: err.Error()}
 		}
 

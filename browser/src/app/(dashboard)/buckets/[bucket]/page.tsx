@@ -1,3 +1,4 @@
+import { notFound } from "next/navigation";
 import type { ReactNode } from "react";
 import { ActivityView } from "@/components/ActivityView";
 import { BucketView } from "@/components/BucketView";
@@ -7,13 +8,25 @@ import { getBucketAccessAction, getBucketConfigAction, listActivityAction } from
 import { parseTab } from "@/lib/bucket-tabs";
 import { formatDay } from "@/lib/format";
 import type { Entry } from "@/lib/objects";
-import { bucketAccess, listBuckets, publicURL, rpc, rpcSettled, serverInfo } from "@/lib/rpc";
+import {
+  bucketAccess,
+  listBuckets,
+  publicURL,
+  RPCError,
+  rpc,
+  rpcSettled,
+  serverInfo,
+} from "@/lib/rpc";
 
 interface RawObject {
   name: string;
   size: number;
   lastModified: string;
   etag?: string;
+}
+
+function missingBucket(code: string | undefined): boolean {
+  return code === "NoSuchBucket" || code === "InvalidBucketName";
 }
 
 export default async function BucketPage({
@@ -23,33 +36,45 @@ export default async function BucketPage({
   params: Promise<{ bucket: string }>;
   searchParams: Promise<{ prefix?: string | string[]; tab?: string | string[] }>;
 }) {
-  const bucket = decodeURIComponent((await params).bucket);
+  const { bucket } = await params;
   const sp = await searchParams;
   const prefix = typeof sp.prefix === "string" ? sp.prefix : "";
   const tab = parseTab(sp.tab);
-  const info = await serverInfo();
-  // Locations expose topology and disk paths
-  const fleet = info?.canSeeFleet ?? false;
+  const [all] = await rpcSettled([listBuckets()]);
+  const buckets = all.status === "fulfilled" ? all.value : [];
+  const current = buckets.find((b) => b.name === bucket);
 
-  // Start selected tab load alongside shared reads
-  const settingsLoad = tab === "settings" ? getBucketConfigAction(bucket) : null;
-  const accessLoad = tab === "access" ? getBucketAccessAction(bucket) : null;
-  const activityLoad = tab === "activity" ? listActivityAction({ bucket }) : null;
-
-  const [list, all, access] = await rpcSettled([
-    tab === "objects"
-      ? rpc<{ objects: RawObject[] | null }>("ListObjects", {
-          bucketName: bucket,
-          prefix,
-          marker: "",
-        })
-      : null,
-    listBuckets(),
-    bucketAccess([bucket]),
+  // ListBuckets checks the root prefix, scoped buckets only reachable at this prefix.
+  const [[list, access], info, settingsLoad, accessLoad, activityLoad] = await Promise.all([
+    rpcSettled([
+      tab === "objects" || !current
+        ? rpc<{ objects: RawObject[] | null }>("ListObjects", {
+            bucketName: bucket,
+            prefix: tab === "activity" ? "" : prefix,
+            marker: "",
+          })
+        : null,
+      bucketAccess([bucket]),
+    ]),
+    serverInfo(),
+    tab === "settings" ? getBucketConfigAction(bucket) : null,
+    tab === "access" ? getBucketAccessAction(bucket) : null,
+    tab === "activity" ? listActivityAction({ bucket }) : null,
   ]);
 
+  if (
+    list.status === "rejected" &&
+    list.reason instanceof RPCError &&
+    missingBucket(list.reason.code)
+  ) {
+    notFound();
+  }
+
+  const configLoad = settingsLoad ?? accessLoad;
+  if (configLoad && "error" in configLoad && missingBucket(configLoad.code)) notFound();
+
   const entries: Entry[] =
-    list.status === "fulfilled" && list.value
+    tab === "objects" && list.status === "fulfilled" && list.value
       ? (list.value.objects ?? []).map((o) => ({
           name: o.name,
           size: o.size,
@@ -57,19 +82,15 @@ export default async function BucketPage({
           etag: o.etag ?? "",
         }))
       : [];
-  const buckets = all.status === "fulfilled" ? all.value : [];
-  const created = buckets.find((b) => b.name === bucket)?.creationDate;
-
   // Bucket key remounts with that bucket data
   let body: ReactNode = null;
-  if (settingsLoad)
-    body = <BucketSettings key={bucket} bucket={bucket} load={await settingsLoad} />;
-  if (accessLoad) body = <BucketAccess key={bucket} bucket={bucket} load={await accessLoad} />;
+  if (settingsLoad) body = <BucketSettings key={bucket} bucket={bucket} load={settingsLoad} />;
+  if (accessLoad) body = <BucketAccess key={bucket} bucket={bucket} load={accessLoad} />;
   if (activityLoad)
     body = (
       <ActivityView
         key={bucket}
-        initial={await activityLoad}
+        initial={activityLoad}
         filters={{ bucket, accessKey: "", group: "" }}
         buckets={[]}
         scope="bucket"
@@ -83,17 +104,17 @@ export default async function BucketPage({
       tab={tab}
       entries={entries}
       error={
-        list.status === "rejected"
+        tab === "objects" && list.status === "rejected"
           ? list.reason instanceof Error
             ? list.reason.message
             : "Failed to load objects"
           : ""
       }
-      created={created ? formatDay(created) : ""}
+      created={current?.creationDate ? formatDay(current.creationDate) : ""}
       access={access.status === "fulfilled" ? (access.value[bucket] ?? null) : null}
       url={`${publicURL()}/${bucket}`}
       buckets={buckets.map((b) => b.name)}
-      showLocations={fleet}
+      showLocations={info?.canSeeFleet ?? false}
     >
       {body}
     </BucketView>
