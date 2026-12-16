@@ -23,6 +23,7 @@ export interface BucketConfig {
   s3Enabled: boolean;
   sftpEnabled: boolean;
   replication: string;
+  compression: string;
 }
 
 // Settings this server mode can store
@@ -37,6 +38,8 @@ export interface BucketFeatures {
   replication: boolean;
   replicationDefault: string;
   regions: number;
+  compression: boolean;
+  compressionDefault: string;
 }
 
 // Bucket config reply, null for unreadable
@@ -47,6 +50,7 @@ export interface RawBucketConfig {
   encryption: boolean | null;
   tags: Tag[] | null;
   replication: string | null;
+  compression: string | null;
 }
 
 export type Control =
@@ -57,7 +61,8 @@ export type Control =
   | "encryption"
   | "tags"
   | "toggles"
-  | "replication";
+  | "replication"
+  | "compression";
 
 // Read permission per control
 export type Readable = Record<Control, boolean>;
@@ -71,6 +76,7 @@ export const ALL_READABLE: Readable = {
   tags: true,
   toggles: true,
   replication: true,
+  compression: true,
 };
 
 export interface ControlContext {
@@ -87,6 +93,7 @@ export interface ConfigChange {
     | "SetBucketVersioning"
     | "SetBucketQuota"
     | "SetBucketReplication"
+    | "SetBucketCompression"
     | "SetBucketEncryption"
     | "SetBucketTags"
     | "SetBucketToggles";
@@ -181,6 +188,7 @@ export function createdConfig(objectLock: boolean): BucketConfig {
     s3Enabled: true,
     sftpEnabled: false,
     replication: "",
+    compression: "",
   };
 }
 
@@ -206,6 +214,7 @@ export function parseBucketConfig(
       s3Enabled: toggles?.s3Enabled ?? base.s3Enabled,
       sftpEnabled: toggles?.sftpEnabled ?? base.sftpEnabled,
       replication: raw.replication ?? "",
+      compression: raw.compression ?? "",
     },
     readable: {
       policy: policy !== null,
@@ -216,6 +225,7 @@ export function parseBucketConfig(
       tags: raw.tags !== null,
       toggles: toggles !== null,
       replication: raw.replication != null,
+      compression: raw.compression != null,
     },
   };
 }
@@ -269,6 +279,13 @@ export function configChanges(
       label: "Replication",
       rpc: "SetBucketReplication",
       params: { policy: next.replication },
+    });
+  }
+  if (next.compression !== loaded.compression) {
+    changes.push({
+      label: "Compression",
+      rpc: "SetBucketCompression",
+      params: { compression: next.compression },
     });
   }
   if (next.encryption !== loaded.encryption) {
@@ -396,6 +413,9 @@ export function controlReason(control: Control, ctx: ControlContext): string | n
     case "replication":
       if (!f.replication) return f.backend ? BACKEND : ERASURE;
       return r.replication ? null : needs("admin:ConfigUpdate");
+    case "compression":
+      if (!f.compression) return BACKEND;
+      return r.compression ? null : needs("admin:ConfigUpdate");
     case "toggles":
       // Protocol settings use tag IAM actions
       if (!f.tags) return BACKEND;

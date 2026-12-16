@@ -73,7 +73,7 @@ func TestMain(m *testing.M) {
 
 	globalActiveCred = auth.Credentials{
 		AccessKey: auth.DefaultAccessKey,
-		SecretKey: auth.DefaultSecretKey,
+		SecretKey: "obstoradmin",
 	}
 
 	// disable ENVs which interfere with tests.

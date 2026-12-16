@@ -19,14 +19,17 @@ repositories {
 
 dependencies {
     // AWS SDK dependencies
-    implementation(platform("software.amazon.awssdk:bom:2.55.6"))
+    implementation(platform("software.amazon.awssdk:bom:2.61.1"))
     implementation("software.amazon.awssdk:s3")
     implementation("software.amazon.awssdk:netty-nio-client")
     implementation("software.amazon.awssdk:aws-crt-client")
 
     // jackson dependency
-    implementation(platform("com.fasterxml.jackson:jackson-bom:2.22.3"))
+    implementation(platform("com.fasterxml.jackson:jackson-bom:2.23.1"))
     implementation("com.fasterxml.jackson.core:jackson-databind")
+
+    // The AWS SDK BOM pins netty
+    implementation(platform("io.netty:netty-bom:4.1.142.Final"))
 }
 
 tasks.withType<ShadowJar> {

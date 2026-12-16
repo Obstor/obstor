@@ -18,6 +18,7 @@
 package cmd
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	crand "crypto/rand"
@@ -38,6 +39,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/klauspost/compress/s2"
+	"github.com/klauspost/compress/zstd"
 	"github.com/obstor/obstor-go/v7/pkg/s3utils"
 	"github.com/obstor/obstor/cmd/config/compress"
 	"github.com/obstor/obstor/cmd/config/dns"
@@ -192,8 +194,7 @@ func checkObjectNameForLengthAndSlash(bucket, object string) error {
 		}
 	}
 	if runtime.GOOS == globalWindowsOSName {
-		// CVE-2023-28433: Explicitly disallowed characters on windows.
-		// Backslash must be rejected to prevent path traversal across buckets.
+		// Reject characters unsupported in Windows paths.
 		if strings.ContainsAny(object, `\:*?"|<>`) {
 			return ObjectNameInvalid{
 				Bucket: bucket,
@@ -404,7 +405,7 @@ func (o ObjectInfo) IsCompressedOK() (bool, error) {
 		return false, nil
 	}
 	switch scheme {
-	case compressionAlgorithmV1, compressionAlgorithmV2:
+	case compressionAlgorithmV1, compressionAlgorithmV2, compressionAlgorithmZstd, compressionAlgorithmDedup:
 		return true, nil
 	}
 	return true, fmt.Errorf("unknown compression scheme: %s", scheme)
@@ -439,19 +440,57 @@ func (o ObjectInfo) GetActualSize() (int64, error) {
 	return o.Size, nil
 }
 
-// Disabling compression for encrypted enabled requests.
-// Using compression and encryption together enables room for side channel attacks.
-// Eliminate non-compressible objects by extensions/content-types.
-func isCompressible(header http.Header, object string) bool {
+// compressionFor returns a write algorithm or "" for raw data.
+func compressionFor(header http.Header, bucket, object string) string {
 	globalCompressConfigMu.Lock()
 	cfg := globalCompressConfig
 	globalCompressConfigMu.Unlock()
 
+	v := globalBucketMetadataSys.compression(bucket)
 	_, ok := crypto.IsRequested(header)
-	if !cfg.Enabled || (ok && !cfg.AllowEncrypted) || excludeForCompression(header, object, cfg) {
-		return false
+	if v == bucketCompressionDedup {
+		if ok {
+			// Skip dedup for encrypted writes because chunks are unencrypted.
+			return ""
+		}
+		return compressionAlgorithmDedup
 	}
-	return true
+	if v != "" {
+		cfg.Enabled, cfg.Algorithm = v != bucketCompressionOff, v
+	}
+	if !cfg.Enabled || (ok && !cfg.AllowEncrypted) || excludeForCompression(header, object, cfg) {
+		return ""
+	}
+	if cfg.Algorithm == compress.Zstd {
+		return compressionAlgorithmZstd
+	}
+	return compressionAlgorithmV2
+}
+
+// errReader returns err on every Read.
+type errReader struct{ err error }
+
+func (e errReader) Read([]byte) (int, error) { return 0, e.err }
+
+// compressSampleSize caps the bytes used to test compressibility.
+const compressSampleSize = 64 << 10
+
+// sampleCompression replays the sample and requires 10% savings.
+func sampleCompression(algo string, r io.Reader) (string, io.Reader) {
+	if algo == compressionAlgorithmDedup {
+		// Deduplication can reuse incompressible chunks.
+		return algo, r
+	}
+	br := bufio.NewReaderSize(r, compressSampleSize)
+	sample, err := br.Peek(compressSampleSize)
+	if err != nil && err != io.EOF {
+		// Replay buffered bytes before returning the read error.
+		return "", io.MultiReader(bytes.NewReader(sample), errReader{err})
+	}
+	if len(sample) > 0 && len(s2.Encode(nil, sample)) > len(sample)/10*9 { //nolint:staticcheck // SA1019: preserve the existing compression sampling behavior
+		return "", br
+	}
+	return algo, br
 }
 
 // Eliminate the non-compressible objects.
@@ -615,6 +654,10 @@ func NewGetObjectReader(rs *HTTPRangeSpec, oi ObjectInfo, opts ObjectOptions, cl
 		return nil, 0, 0, err
 	}
 
+	if opts.RawManifest && oi.UserDefined[ReservedMetadataPrefix+"compression"] == compressionAlgorithmDedup {
+		isCompressed = false
+	}
+
 	// if object is encrypted, transition content without decrypting.
 	if opts.TransitionStatus == lifecycle.TransitionPending && (isEncrypted || isCompressed) {
 		isEncrypted = false
@@ -681,20 +724,18 @@ func NewGetObjectReader(rs *HTTPRangeSpec, oi ObjectInfo, opts ObjectOptions, cl
 				}
 				oi.Size = decLength
 			}
-			// Decompression reader.
-			s2Reader := s2.NewReader(inputReader)
-			// Apply the skipLen and limit on the decompressed stream.
-			if decOff > 0 {
-				if err = s2Reader.Skip(decOff); err != nil {
-					// Call the cleanup funcs
-					for i := len(cFns) - 1; i >= 0; i-- {
-						cFns[i]()
-					}
-					return nil, err
+			// Apply skip and limit to the decoded stream.
+			plain, done, err := newDecompressReader(oi.UserDefined[ReservedMetadataPrefix+"compression"], oi.Bucket, inputReader, decOff)
+			if err != nil {
+				// Run cleanup in reverse order.
+				for i := len(cFns) - 1; i >= 0; i-- {
+					cFns[i]()
 				}
+				return nil, err
 			}
+			cFns = append(cFns, done)
 
-			decReader := io.LimitReader(s2Reader, decLength)
+			decReader := io.LimitReader(plain, decLength)
 			if decLength > compReadAheadSize {
 				rah, err := readahead.NewReaderSize(decReader, compReadAheadBuffers, compReadAheadBufSize)
 				if err == nil {
@@ -881,6 +922,14 @@ func (p *PutObjReader) WithEncryption(encReader *hash.Reader, objEncKey *crypto.
 	return p, nil
 }
 
+// withPlain hashes original data for the ETag.
+func (p *PutObjReader) withPlain(plain *hash.Reader) *PutObjReader {
+	if plain != nil {
+		p.rawReader = plain
+	}
+	return p
+}
+
 // NewPutObjReader returns a new PutObjReader. It uses given hash.Reader's
 // MD5Current method to construct md5sum when requested downstream.
 func NewPutObjReader(rawReader *hash.Reader) *PutObjReader {
@@ -916,39 +965,69 @@ func CleanObstorInternalMetadataKeys(metadata map[string]string) map[string]stri
 	return newMeta
 }
 
-// newS2CompressReader will read data from r, compress it and return the compressed data as a Reader.
-// Use Close to ensure resources are released on incomplete streams.
-//
-// input 'on' is always recommended such that this function works
-// properly, because we do not wish to create an object even if
-// client closed the stream prematurely.
-func newS2CompressReader(r io.Reader, on int64) io.ReadCloser {
+var zstdEncoders = sync.Pool{New: func() interface{} {
+	enc, _ := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
+	return enc
+}}
+
+// newCompressReader returns a compressed stream to close.
+func newCompressReader(algo, bucket string, r io.Reader, on int64) io.ReadCloser {
+	if algo == compressionAlgorithmDedup {
+		return newDedupReader(bucket, r, on)
+	}
 	pr, pw := io.Pipe()
-	comp := s2.NewWriter(pw)
+	var comp io.WriteCloser = s2.NewWriter(pw)
+	release := func() {}
+	if algo == compressionAlgorithmZstd {
+		enc := zstdEncoders.Get().(*zstd.Encoder)
+		enc.Reset(pw)
+		comp = enc
+		release = func() {
+			enc.Reset(nil)
+			zstdEncoders.Put(enc)
+		}
+	}
 	// Copy input to compressor
 	go func() {
 		cn, err := io.Copy(comp, r)
-		if err != nil {
-			_ = comp.Close()
-			pw.CloseWithError(err)
-			return
+		if err == nil && on > 0 && on != cn {
+			// Client did not send all data.
+			err = IncompleteBody{}
 		}
-		if on > 0 && on != cn {
-			// if client didn't sent all data
-			// from the client verify here.
-			_ = comp.Close()
-			pw.CloseWithError(IncompleteBody{})
-			return
+		if cerr := comp.Close(); err == nil {
+			err = cerr
 		}
-		// Close the stream.
-		if err = comp.Close(); err != nil {
-			pw.CloseWithError(err)
-			return
-		}
-		// Everything ok, do regular close.
-		_ = pw.Close()
+		release()
+		// Close normally when err is nil.
+		pw.CloseWithError(err)
 	}()
 	return pr
+}
+
+// newDecompressReader skips decoded bytes and returns cleanup.
+func newDecompressReader(algo, bucket string, r io.Reader, skip int64) (io.Reader, func(), error) {
+	if algo == compressionAlgorithmDedup {
+		d := &dedupReader{bucket: bucket, manifest: r, skip: skip}
+		return d, d.Close, nil
+	}
+	if algo == compressionAlgorithmZstd {
+		dec, err := zstd.NewReader(r, zstd.WithDecoderConcurrency(1))
+		if err != nil {
+			return nil, nil, err
+		}
+		if _, err = io.CopyN(io.Discard, dec, skip); err != nil {
+			dec.Close()
+			return nil, nil, err
+		}
+		return dec, dec.Close, nil
+	}
+	s2Reader := s2.NewReader(r)
+	if skip > 0 {
+		if err := s2Reader.Skip(skip); err != nil {
+			return nil, nil, err
+		}
+	}
+	return s2Reader, func() {}, nil
 }
 
 // compressSelfTest performs a self-test to ensure that compression
@@ -972,18 +1051,19 @@ func compressSelfTest() {
 		}
 	}
 	const skip = 2<<20 + 511
-	r := newS2CompressReader(bytes.NewBuffer(data), int64(len(data)))
-	b, err := io.ReadAll(r)
-	failOnErr(err)
-	failOnErr(r.Close())
-	// Decompression reader.
-	s2Reader := s2.NewReader(bytes.NewBuffer(b))
-	// Apply the skipLen on the decompressed stream.
-	failOnErr(s2Reader.Skip(skip))
-	got, err := io.ReadAll(s2Reader)
-	failOnErr(err)
-	if !bytes.Equal(got, data[skip:]) {
-		logger.Fatal(errSelfTestFailure, "compress: self-test roundtrip mismatch.")
-
+	for _, algo := range []string{compressionAlgorithmV2, compressionAlgorithmZstd} {
+		r := newCompressReader(algo, "", bytes.NewBuffer(data), int64(len(data)))
+		b, err := io.ReadAll(r)
+		failOnErr(err)
+		failOnErr(r.Close())
+		// Skip within the decoded stream.
+		dec, done, err := newDecompressReader(algo, "", bytes.NewBuffer(b), skip)
+		failOnErr(err)
+		got, err := io.ReadAll(dec)
+		done()
+		failOnErr(err)
+		if !bytes.Equal(got, data[skip:]) {
+			logger.Fatal(errSelfTestFailure, "compress: self-test roundtrip mismatch.")
+		}
 	}
 }

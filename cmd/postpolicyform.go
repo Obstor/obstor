@@ -136,6 +136,10 @@ func sanitizePolicy(r io.Reader) (io.Reader, error) {
 			// This is a JSON object type (that preserves key order)
 			kvs = mv.Value.(jstream.KVS)
 			for _, kv := range kvs {
+				// Require exact case because encoding/json folds field names.
+				if kv.Key != "expiration" && kv.Key != "conditions" {
+					return nil, fmt.Errorf("input policy has unknown field %q", kv.Key)
+				}
 				if sset.Contains(kv.Key) {
 					// Reject duplicate conditions or expiration.
 					return nil, fmt.Errorf("input policy has multiple %s, please fix your client code", kv.Key)

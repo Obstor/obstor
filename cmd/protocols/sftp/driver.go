@@ -25,9 +25,11 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	obstor "github.com/obstor/obstor/cmd"
+	"github.com/obstor/obstor/pkg/event"
 	"github.com/obstor/obstor/pkg/hash"
 	xsftp "github.com/pkg/sftp"
 )
@@ -38,13 +40,62 @@ const sftpMaxFileSize = 5 << 30
 // Records SFTP mutations
 var recordActivity = obstor.RecordActivity
 
+// sftpNotify sends bucket notifications and is replaceable in tests.
+var sftpNotify = obstor.SFTPNotify
+
 // sftp.FileReader, sftp.FileWriter, sftp.FileCmder, sftp.FileLister.
 type sftpDriver struct {
-	accessKey string
+	accessKey  string
+	remoteIP   string
+	openWrites atomic.Int64 // uploads in progress for this session
+}
+
+// sftpMaxOpenWrites caps uploads per session.
+const sftpMaxOpenWrites = 32
+
+// sftpRecheckInterval sets access check frequency.
+var sftpRecheckInterval = 30 * time.Second
+
+// accessGate checks access at most once per interval.
+type accessGate struct {
+	mu    sync.Mutex
+	check func() error
+	next  time.Time
+}
+
+func (g *accessGate) allowed() error {
+	if g == nil || g.check == nil {
+		return nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if now := time.Now(); now.After(g.next) {
+		if err := g.check(); err != nil {
+			return os.ErrPermission
+		}
+		g.next = now.Add(sftpRecheckInterval)
+	}
+	return nil
+}
+
+// gate creates recurring access checks for an open file.
+func (d *sftpDriver) gate(bucket, object string, action obstor.SFTPAction) *accessGate {
+	return &accessGate{
+		next:  time.Now().Add(sftpRecheckInterval),
+		check: func() error { return obstor.CheckSFTPAccess(d.accessKey, d.remoteIP, bucket, object, action) },
+	}
 }
 
 func newSFTPDriver(accessKey string) *sftpDriver {
 	return &sftpDriver{accessKey: accessKey}
+}
+
+// actualSize prefers logical size and falls back to stored size.
+func actualSize(oi obstor.ObjectInfo) int64 {
+	if size, err := oi.GetActualSize(); err == nil {
+		return size
+	}
+	return oi.Size
 }
 
 // Split an SFTP path into bucket and object key.
@@ -75,7 +126,7 @@ func (d *sftpDriver) Fileread(r *xsftp.Request) (io.ReaderAt, error) {
 	if bucket == "" || object == "" {
 		return nil, os.ErrInvalid
 	}
-	if err := obstor.CheckSFTPAccess(d.accessKey, bucket, object, obstor.SFTPActionGetObject); err != nil {
+	if err := obstor.CheckSFTPAccess(d.accessKey, d.remoteIP, bucket, object, obstor.SFTPActionGetObject); err != nil {
 		return nil, os.ErrPermission
 	}
 
@@ -90,8 +141,15 @@ func (d *sftpDriver) Fileread(r *xsftp.Request) (io.ReaderAt, error) {
 		return nil, sftpErrorMap(err)
 	}
 
+	// Use logical size for objects with storage encoding.
+	size, err := oi.GetActualSize()
+	if err != nil {
+		return nil, sftpErrorMap(err)
+	}
+	sftpNotify(event.ObjectAccessedGet, bucket, oi, d.accessKey, d.remoteIP)
 	return &rangeReaderAt{
-		size: oi.Size,
+		size: size,
+		gate: d.gate(bucket, object, obstor.SFTPActionGetObject),
 		open: func(off int64) (io.ReadCloser, error) {
 			var rs *obstor.HTTPRangeSpec
 			if off > 0 {
@@ -112,7 +170,7 @@ func (d *sftpDriver) Filewrite(r *xsftp.Request) (io.WriterAt, error) {
 	if bucket == "" || object == "" {
 		return nil, os.ErrInvalid
 	}
-	if err := obstor.CheckSFTPAccess(d.accessKey, bucket, object, obstor.SFTPActionPutObject); err != nil {
+	if err := obstor.CheckSFTPAccess(d.accessKey, d.remoteIP, bucket, object, obstor.SFTPActionPutObject); err != nil {
 		return nil, os.ErrPermission
 	}
 
@@ -121,28 +179,76 @@ func (d *sftpDriver) Filewrite(r *xsftp.Request) (io.WriterAt, error) {
 		return nil, err
 	}
 
+	// Honor exclusive create and reject append.
+	flags := r.Pflags()
+	if flags.Append {
+		return nil, fmt.Errorf("append is not supported")
+	}
+	if flags.Excl {
+		if _, err := objAPI.GetObjectInfo(context.Background(), bucket, object, obstor.ObjectOptions{}); err == nil {
+			return nil, os.ErrExist
+		}
+	}
+	opts, err := obstor.SFTPObjectOptions(bucket, true)
+	if err != nil {
+		return nil, os.ErrPermission
+	}
+	if err := obstor.SFTPCheckQuota(bucket, 0); err != nil {
+		return nil, sftpErrorMap(err)
+	}
+	if d.openWrites.Add(1) > sftpMaxOpenWrites {
+		d.openWrites.Add(-1)
+		return nil, fmt.Errorf("too many open uploads")
+	}
+
 	pr, pw := io.Pipe()
 	done := make(chan error, 1)
 	go func() {
-		hashReader, herr := hash.NewReader(pr, -1, "", "", -1)
+		defer d.openWrites.Add(-1)
+		hashReader, herr := hash.NewReader(&quotaReader{r: pr, bucket: bucket}, -1, "", "", -1)
 		if herr != nil {
 			_ = pr.CloseWithError(herr)
 			done <- herr
 			return
 		}
-		_, perr := objAPI.PutObject(context.Background(), bucket, object, obstor.NewPutObjReader(hashReader), obstor.ObjectOptions{})
+		oi, perr := objAPI.PutObject(context.Background(), bucket, object, obstor.NewPutObjReader(hashReader), opts)
 		_ = pr.CloseWithError(perr)
+		if perr == nil {
+			sftpNotify(event.ObjectCreatedPut, bucket, oi, d.accessKey, d.remoteIP)
+		}
 		done <- sftpErrorMap(perr)
 	}()
 
 	return &sftpFileWriter{
 		streamingWriterAt: &streamingWriterAt{w: pw},
+		gate:              d.gate(bucket, object, obstor.SFTPActionPutObject),
 		pw:                pw,
 		done:              done,
 		accessKey:         d.accessKey,
 		bucket:            bucket,
 		object:            object,
 	}, nil
+}
+
+// quotaReader enforces bucket quota as upload bytes arrive.
+type quotaReader struct {
+	r       io.Reader
+	bucket  string
+	total   int64
+	checked int64
+}
+
+func (q *quotaReader) Read(p []byte) (int, error) {
+	n, err := q.r.Read(p)
+	q.total += int64(n)
+	// Check quota in 32 MiB increments.
+	if q.total-q.checked >= 32<<20 {
+		q.checked = q.total
+		if qerr := obstor.SFTPCheckQuota(q.bucket, q.total); qerr != nil {
+			return n, qerr
+		}
+	}
+	return n, err
 }
 
 // Filecmd implements sftp.FileCmder.
@@ -164,13 +270,13 @@ func (d *sftpDriver) Filecmd(r *xsftp.Request) error {
 		if srcBucket == "" || srcObject == "" || dstBucket == "" || dstObject == "" {
 			return os.ErrInvalid
 		}
-		if err := obstor.CheckSFTPAccess(d.accessKey, srcBucket, srcObject, obstor.SFTPActionGetObject); err != nil {
+		if err := obstor.CheckSFTPAccess(d.accessKey, d.remoteIP, srcBucket, srcObject, obstor.SFTPActionGetObject); err != nil {
 			return os.ErrPermission
 		}
-		if err := obstor.CheckSFTPAccess(d.accessKey, dstBucket, dstObject, obstor.SFTPActionPutObject); err != nil {
+		if err := obstor.CheckSFTPAccess(d.accessKey, d.remoteIP, dstBucket, dstObject, obstor.SFTPActionPutObject); err != nil {
 			return os.ErrPermission
 		}
-		if err := obstor.CheckSFTPAccess(d.accessKey, srcBucket, srcObject, obstor.SFTPActionDeleteObject); err != nil {
+		if err := obstor.CheckSFTPAccess(d.accessKey, d.remoteIP, srcBucket, srcObject, obstor.SFTPActionDeleteObject); err != nil {
 			return os.ErrPermission
 		}
 		if srcBucket == dstBucket && srcObject == dstObject {
@@ -179,7 +285,14 @@ func (d *sftpDriver) Filecmd(r *xsftp.Request) error {
 			}
 			return nil
 		}
-		return d.record("RenameObject", dstBucket, dstObject, renameObject(ctx, objAPI, srcBucket, srcObject, dstBucket, dstObject))
+		created, removed, err := renameObject(ctx, objAPI, srcBucket, srcObject, dstBucket, dstObject)
+		if created.Name != "" {
+			sftpNotify(event.ObjectCreatedPut, dstBucket, created, d.accessKey, d.remoteIP)
+		}
+		if err == nil {
+			d.notifyDelete(srcBucket, srcObject, removed)
+		}
+		return d.record("RenameObject", dstBucket, dstObject, err)
 
 	case "Rmdir":
 		bucket, prefix := parseSFTPPath(r.Filepath)
@@ -187,20 +300,21 @@ func (d *sftpDriver) Filecmd(r *xsftp.Request) error {
 			return os.ErrPermission
 		}
 		if prefix == "" {
-			// Deleting a bucket.
-			if err := obstor.CheckSFTPAccess(d.accessKey, bucket, "", obstor.SFTPActionDeleteBucket); err != nil {
-				return os.ErrPermission
-			}
-			return d.record("DeleteBucket", bucket, "", sftpErrorMap(objAPI.DeleteBucket(ctx, bucket, false)))
+			// Manage buckets via S3 or the console to refresh caches.
+			return os.ErrPermission
 		}
-		if err := obstor.CheckSFTPAccess(d.accessKey, bucket, prefix, obstor.SFTPActionDeleteObject); err != nil {
+		if err := obstor.CheckSFTPAccess(d.accessKey, d.remoteIP, bucket, prefix, obstor.SFTPActionDeleteObject); err != nil {
+			return os.ErrPermission
+		}
+		opts, err := obstor.SFTPObjectOptions(bucket, false)
+		if err != nil {
 			return os.ErrPermission
 		}
 		// Delete directory marker if it exists.
 		if !strings.HasSuffix(prefix, "/") {
 			prefix += "/"
 		}
-		_, _ = objAPI.DeleteObject(ctx, bucket, prefix, obstor.ObjectOptions{})
+		_, _ = objAPI.DeleteObject(ctx, bucket, prefix, opts)
 		return d.record("DeleteObject", bucket, prefix, nil)
 
 	case "Mkdir":
@@ -209,13 +323,14 @@ func (d *sftpDriver) Filecmd(r *xsftp.Request) error {
 			return os.ErrInvalid
 		}
 		if prefix == "" {
-			// Creating a bucket.
-			if err := obstor.CheckSFTPAccess(d.accessKey, bucket, "", obstor.SFTPActionCreateBucket); err != nil {
-				return os.ErrPermission
-			}
-			return d.record("PutBucket", bucket, "", sftpErrorMap(objAPI.MakeBucketWithLocation(ctx, bucket, obstor.BucketOptions{})))
+			// Manage buckets via S3 or the console.
+			return os.ErrPermission
 		}
-		if err := obstor.CheckSFTPAccess(d.accessKey, bucket, prefix, obstor.SFTPActionPutObject); err != nil {
+		if err := obstor.CheckSFTPAccess(d.accessKey, d.remoteIP, bucket, prefix, obstor.SFTPActionPutObject); err != nil {
+			return os.ErrPermission
+		}
+		opts, err := obstor.SFTPObjectOptions(bucket, true)
+		if err != nil {
 			return os.ErrPermission
 		}
 		// Create a directory marker object.
@@ -226,7 +341,7 @@ func (d *sftpDriver) Filecmd(r *xsftp.Request) error {
 		if err != nil {
 			return d.record("PutObject", bucket, prefix, err)
 		}
-		_, err = objAPI.PutObject(ctx, bucket, prefix, obstor.NewPutObjReader(hashReader), obstor.ObjectOptions{})
+		_, err = objAPI.PutObject(ctx, bucket, prefix, obstor.NewPutObjReader(hashReader), opts)
 		return d.record("PutObject", bucket, prefix, sftpErrorMap(err))
 
 	case "Remove":
@@ -234,10 +349,17 @@ func (d *sftpDriver) Filecmd(r *xsftp.Request) error {
 		if bucket == "" || object == "" {
 			return os.ErrInvalid
 		}
-		if err := obstor.CheckSFTPAccess(d.accessKey, bucket, object, obstor.SFTPActionDeleteObject); err != nil {
+		if err := obstor.CheckSFTPAccess(d.accessKey, d.remoteIP, bucket, object, obstor.SFTPActionDeleteObject); err != nil {
 			return os.ErrPermission
 		}
-		_, err := objAPI.DeleteObject(ctx, bucket, object, obstor.ObjectOptions{})
+		opts, err := obstor.SFTPObjectOptions(bucket, false)
+		if err != nil {
+			return os.ErrPermission
+		}
+		oi, err := objAPI.DeleteObject(ctx, bucket, object, opts)
+		if err == nil {
+			d.notifyDelete(bucket, object, oi)
+		}
 		return d.record("DeleteObject", bucket, object, sftpErrorMap(err))
 
 	case "Symlink":
@@ -250,6 +372,16 @@ func (d *sftpDriver) Filecmd(r *xsftp.Request) error {
 	return fmt.Errorf("unsupported command: %s", r.Method)
 }
 
+// notifyDelete emits a removal or delete marker event.
+func (d *sftpDriver) notifyDelete(bucket, object string, oi obstor.ObjectInfo) {
+	name := event.ObjectRemovedDelete
+	if oi.DeleteMarker {
+		name = event.ObjectRemovedDeleteMarkerCreated
+	}
+	oi.Bucket, oi.Name = bucket, object
+	sftpNotify(name, bucket, oi, d.accessKey, d.remoteIP)
+}
+
 // Record authorized SFTP mutation
 func (d *sftpDriver) record(api, bucket, object string, err error) error {
 	status := http.StatusOK
@@ -260,27 +392,59 @@ func (d *sftpDriver) record(api, bucket, object string, err error) error {
 	return err
 }
 
-// Copy source then delete it
-func renameObject(ctx context.Context, objAPI obstor.ObjectLayer, srcBucket, srcObject, dstBucket, dstObject string) error {
+// renameObject copies then deletes, setting created after copying.
+func renameObject(ctx context.Context, objAPI obstor.ObjectLayer, srcBucket, srcObject, dstBucket, dstObject string) (created, removed obstor.ObjectInfo, err error) {
 	reader, err := objAPI.GetObjectNInfo(ctx, srcBucket, srcObject, nil, nil, obstor.ReadLock, obstor.ObjectOptions{})
 	if err != nil {
-		return sftpErrorMap(err)
+		return created, removed, sftpErrorMap(err)
 	}
-	srcSize := reader.ObjInfo.Size
+	closeReader := sync.OnceFunc(func() { _ = reader.Close() })
+	defer closeReader()
+	// Use decoded size because the reader returns original content.
+	srcSize, err := reader.ObjInfo.GetActualSize()
+	if err != nil {
+		return created, removed, sftpErrorMap(err)
+	}
+	putOpts, err := obstor.SFTPObjectOptions(dstBucket, true)
+	if err != nil {
+		return created, removed, os.ErrPermission
+	}
+	delOpts, err := obstor.SFTPObjectOptions(srcBucket, false)
+	if err != nil {
+		return created, removed, os.ErrPermission
+	}
+	if srcBucket != dstBucket {
+		if err := obstor.SFTPCheckQuota(dstBucket, srcSize); err != nil {
+			return created, removed, sftpErrorMap(err)
+		}
+	}
+	putOpts.UserDefined = renameMetadata(reader.ObjInfo)
 	hashReader, err := hash.NewReader(reader, srcSize, "", "", srcSize)
 	if err != nil {
-		_ = reader.Close()
-		return err
+		return created, removed, err
 	}
-	_, perr := objAPI.PutObject(ctx, dstBucket, dstObject, obstor.NewPutObjReader(hashReader), obstor.ObjectOptions{})
-	_ = reader.Close()
-	if perr != nil {
-		return sftpErrorMap(perr)
+	created, err = objAPI.PutObject(ctx, dstBucket, dstObject, obstor.NewPutObjReader(hashReader), putOpts)
+	if err != nil {
+		return obstor.ObjectInfo{}, removed, sftpErrorMap(err)
 	}
-	if _, err := objAPI.DeleteObject(ctx, srcBucket, srcObject, obstor.ObjectOptions{}); err != nil {
-		return sftpErrorMap(err)
+	closeReader()
+	removed, err = objAPI.DeleteObject(ctx, srcBucket, srcObject, delOpts)
+	return created, removed, sftpErrorMap(err)
+}
+
+// renameMetadata keeps content headers and user metadata.
+func renameMetadata(oi obstor.ObjectInfo) map[string]string {
+	meta := map[string]string{}
+	for k, v := range oi.UserDefined {
+		switch lk := strings.ToLower(k); {
+		case strings.HasPrefix(lk, "x-amz-meta-"), lk == "content-type", lk == "content-encoding", lk == "content-disposition", lk == "content-language", lk == "cache-control":
+			meta[k] = v
+		}
 	}
-	return nil
+	if oi.ContentType != "" {
+		meta["content-type"] = oi.ContentType
+	}
+	return meta
 }
 
 // Filelist implements sftp.FileLister.
@@ -304,7 +468,7 @@ func (d *sftpDriver) Filelist(r *xsftp.Request) (xsftp.ListerAt, error) {
 			}
 			entries := make([]os.FileInfo, 0, len(buckets))
 			for _, b := range buckets {
-				if err := obstor.CheckSFTPAccess(d.accessKey, b.Name, "", obstor.SFTPActionListBucket); err != nil {
+				if err := obstor.CheckSFTPAccess(d.accessKey, d.remoteIP, b.Name, "", obstor.SFTPActionListBucket); err != nil {
 					continue
 				}
 				entries = append(entries, &sftpFileInfo{
@@ -317,7 +481,7 @@ func (d *sftpDriver) Filelist(r *xsftp.Request) (xsftp.ListerAt, error) {
 			}
 			return listerAt(entries), nil
 		}
-		if err := obstor.CheckSFTPAccess(d.accessKey, bucket, "", obstor.SFTPActionListBucket); err != nil {
+		if err := obstor.CheckSFTPAccess(d.accessKey, d.remoteIP, bucket, "", obstor.SFTPActionListBucket); err != nil {
 			return nil, os.ErrPermission
 		}
 
@@ -354,7 +518,7 @@ func (d *sftpDriver) Filelist(r *xsftp.Request) (xsftp.ListerAt, error) {
 			}
 			entries = append(entries, &sftpFileInfo{
 				name:    name,
-				size:    obj.Size,
+				size:    actualSize(obj),
 				mode:    0644,
 				modTime: obj.ModTime,
 				isDir:   false,
@@ -373,7 +537,7 @@ func (d *sftpDriver) Filelist(r *xsftp.Request) (xsftp.ListerAt, error) {
 				isDir:   true,
 			}}), nil
 		}
-		if err := obstor.CheckSFTPAccess(d.accessKey, bucket, prefix, obstor.SFTPActionListBucket); err != nil {
+		if err := obstor.CheckSFTPAccess(d.accessKey, d.remoteIP, bucket, prefix, obstor.SFTPActionListBucket); err != nil {
 			return nil, os.ErrPermission
 		}
 		if prefix == "" {
@@ -423,7 +587,7 @@ func (d *sftpDriver) Filelist(r *xsftp.Request) (xsftp.ListerAt, error) {
 		}
 		return listerAt([]os.FileInfo{&sftpFileInfo{
 			name:    name,
-			size:    oi.Size,
+			size:    actualSize(oi),
 			mode:    0644,
 			modTime: oi.ModTime,
 			isDir:   false,
@@ -522,11 +686,21 @@ func (s *streamingWriterAt) flushParkedLocked() error {
 
 type sftpFileWriter struct {
 	*streamingWriterAt
+	gate      *accessGate
 	pw        *io.PipeWriter
 	done      chan error
 	accessKey string
 	bucket    string
 	object    string
+}
+
+// WriteAt fails when the account loses write access.
+func (w *sftpFileWriter) WriteAt(p []byte, off int64) (int, error) {
+	if err := w.gate.allowed(); err != nil {
+		w.TransferError(err)
+		return 0, err
+	}
+	return w.streamingWriterAt.WriteAt(p, off)
 }
 
 func (w *sftpFileWriter) Close() (err error) {
@@ -584,6 +758,7 @@ type rangeReaderAt struct {
 	seq    sync.Cond // lazily bound to mu; signaled whenever curOff changes
 	size   int64
 	open   func(off int64) (io.ReadCloser, error)
+	gate   *accessGate
 	cur    io.ReadCloser
 	curOff int64
 	closed bool
@@ -595,6 +770,9 @@ func (r *rangeReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	}
 	if len(p) == 0 {
 		return 0, nil
+	}
+	if err := r.gate.allowed(); err != nil {
+		return 0, err
 	}
 
 	r.mu.Lock()

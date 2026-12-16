@@ -64,7 +64,11 @@ docker run -p 9000:9000 --name obstor1 \
 ```
 
 ### Run Obstor Docker as a regular user
-Docker provides standardized mechanisms to run docker containers as non-root users.
+The image runs as the built-in `obstor` user (uid 1000, gid 1000), not root. A new named volume on `/data` is writable as is. A bind-mounted host directory must be writable by uid 1000: `chown -R 1000:1000 /mnt/data` on the host. Without `OBSTOR_ROOT_USER` and `OBSTOR_ROOT_PASSWORD`, the server generates a random root password on first start, prints it in the log, and saves it under `/home/obstor/.obstor/root-credentials`; mount that directory to keep it across containers.
+
+If you start the container with `--user 0`, the entrypoint gives `/data` and any drive directories named on the command line to the `obstor` user and continues as that user; the server itself never runs as root.
+
+To pick another user, use `--user`. The entrypoint then changes no ownership.
 
 #### GNU/Linux and macOS
 On Linux and macOS you can use `--user` to run the container as regular user.

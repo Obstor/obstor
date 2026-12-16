@@ -490,3 +490,24 @@ func TestStatementValidate(t *testing.T) {
 		}
 	}
 }
+
+// Limit object-only grants to object operations.
+func TestStatementObjectGrantBucketReach(t *testing.T) {
+	objOnly := NewStatement(policy.Allow, NewActionSet(AllActions), NewResourceSet(NewResource("mybucket", "*")), condition.NewFunctions())
+	both := NewStatement(policy.Allow, NewActionSet(AllActions), NewResourceSet(NewResource("mybucket", ""), NewResource("mybucket", "*")), condition.NewFunctions())
+
+	for _, action := range []Action{DeleteBucketAction, PutBucketPolicyAction, PutBucketVersioningAction, CreateBucketAction} {
+		if objOnly.IsAllowed(Args{Action: action, BucketName: "mybucket"}) {
+			t.Errorf("object-only grant allowed bucket action %s", action)
+		}
+		if !both.IsAllowed(Args{Action: action, BucketName: "mybucket"}) {
+			t.Errorf("bucket grant denied bucket action %s", action)
+		}
+	}
+	if !objOnly.IsAllowed(Args{Action: ListBucketAction, BucketName: "mybucket"}) {
+		t.Error("object-only grant should still list the bucket")
+	}
+	if !objOnly.IsAllowed(Args{Action: PutObjectAction, BucketName: "mybucket", ObjectName: "a"}) {
+		t.Error("object-only grant should still write objects")
+	}
+}

@@ -49,6 +49,10 @@ type ObjectOptions struct {
 	PartNumber       int                                                   // only useful in case of GetObject/HeadObject
 	CheckPrecondFn   CheckPreconditionFn                                   // only set during GetObject/HeadObject/CopyObjectPart preconditional valuation
 	TransitionStatus string                                                // status of the transition
+	TrailingChecksum func() string                                         // set for trailer uploads; returns the verified checksum once the body is read
+	NoOverwrite      bool                                                  // If-None-Match: *, fail with PreConditionFailed when the object exists
+	RawManifest      bool                                                  // read a deduplicated object's stored manifest instead of its content
+	OlderThan        time.Time                                             // DeleteObject: fail with PreConditionFailed unless the object's ModTime is before this
 	NoLock           bool                                                  // indicates to lower layers if the caller is expecting to hold locks.
 	ParentIsObject   func(ctx context.Context, bucket, parent string) bool // Used to verify if parent is an object.
 

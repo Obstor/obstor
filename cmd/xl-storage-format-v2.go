@@ -1144,6 +1144,11 @@ func (z xlMetaV2) ListVersions(volume, path string) ([]FileInfo, time.Time, erro
 		versions = append(versions, fi)
 	}
 
+	// Treat decoded metadata with zero versions as corrupt.
+	if len(versions) == 0 {
+		return nil, time.Time{}, errFileCorrupt
+	}
+
 	sort.Sort(versionsSorter(versions))
 
 	for i := range versions {

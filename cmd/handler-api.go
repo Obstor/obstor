@@ -134,6 +134,7 @@ func (t *apiConfig) getRequestsPool() (chan struct{}, time.Duration) {
 
 // maxClients throttles the S3 API calls
 func maxClients(f http.HandlerFunc) http.HandlerFunc {
+	f = slowClientGuard(f)
 	return func(w http.ResponseWriter, r *http.Request) {
 		pool, deadline := globalAPIConfig.getRequestsPool()
 		if pool == nil {

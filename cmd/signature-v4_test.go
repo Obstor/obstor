@@ -24,6 +24,8 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	xhttp "github.com/obstor/obstor/cmd/http"
 )
 
 func niceError(code APIErrorCode) string {
@@ -298,5 +300,31 @@ func TestDoesPresignedSignatureMatch(t *testing.T) {
 		if err != testCase.expected {
 			t.Errorf("(%d) expected to get %s, instead got %s", i, niceError(testCase.expected), niceError(err))
 		}
+	}
+}
+
+func TestPresignedRejectsUnsignedCopySource(t *testing.T) {
+	obj, fsDir, err := prepareFS()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(fsDir)
+	if err = newTestConfig(globalObstorDefaultRegion, obj); err != nil {
+		t.Fatal(err)
+	}
+
+	req, err := http.NewRequest(http.MethodPut, "http://127.0.0.1:9000/bucket/object", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = preSignV4(req, globalActiveCred.AccessKey, globalActiveCred.SecretKey, 60); err != nil {
+		t.Fatal(err)
+	}
+	if code := doesPresignedSignatureMatch(unsignedPayload, req, globalServerRegion, serviceS3); code != ErrNone {
+		t.Fatalf("untouched presigned URL: expected %d, got %d", ErrNone, code)
+	}
+	req.Header.Set(xhttp.AmzCopySource, "/other-bucket/secret")
+	if code := doesPresignedSignatureMatch(unsignedPayload, req, globalServerRegion, serviceS3); code != ErrUnsignedHeaders {
+		t.Fatalf("added x-amz-copy-source: expected %d, got %d", ErrUnsignedHeaders, code)
 	}
 }

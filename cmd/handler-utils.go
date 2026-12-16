@@ -18,7 +18,6 @@
 package cmd
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -28,6 +27,7 @@ import (
 	"net/http"
 	"net/textproto"
 	"net/url"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -281,85 +281,54 @@ func trimAwsChunkedContentEncoding(contentEnc string) (trimmedContentEnc string)
 	return strings.Join(newEncs, ",")
 }
 
-// Validate form field size for s3 specification requirement.
-func validateFormFieldSize(ctx context.Context, formValues http.Header) error {
-	// Iterate over form values
-	for k := range formValues {
-		// Check if value's field exceeds S3 limit
-		if int64(len(formValues.Get(k))) > maxFormFieldSize {
-			logger.LogIf(ctx, errSizeUnexpected)
-			return errSizeUnexpected
+// Cap field sizes and leaves file data unread.
+func readPostPolicyForm(reader *multipart.Reader) (filePart *multipart.Part, formValues http.Header, err error) {
+	formValues = make(http.Header)
+	total := int64(0)
+	for {
+		part, err := reader.NextPart()
+		if err == io.EOF {
+			return nil, formValues, nil
 		}
+		if err != nil {
+			return nil, nil, err
+		}
+		name := http.CanonicalHeaderKey(part.FormName())
+		if name == "File" {
+			// Stop at the file field, as S3 does.
+			return part, formValues, nil
+		}
+		value, err := io.ReadAll(io.LimitReader(part, maxFormFieldSize+1))
+		if err != nil {
+			return nil, nil, err
+		}
+		total += int64(len(name) + len(value))
+		if int64(len(value)) > maxFormFieldSize || total > maxFormMemory {
+			return nil, nil, errSizeUnexpected
+		}
+		formValues[name] = append(formValues[name], string(value))
 	}
-
-	// Success.
-	return nil
 }
 
-// Extract form fields and file data from a HTTP POST Policy
-func extractPostPolicyFormValues(ctx context.Context, form *multipart.Form) (filePart io.ReadCloser, fileName string, fileSize int64, formValues http.Header, err error) {
-	/// HTML Form values
-	fileName = ""
-
-	// Canonicalize the form values into http.Header.
-	formValues = make(http.Header)
-	for k, v := range form.Value {
-		formValues[http.CanonicalHeaderKey(k)] = v
+// Return temp file to close and remove.
+func spoolPostPolicyFile(src io.Reader, maxSize int64) (*os.File, int64, error) {
+	f, err := os.CreateTemp("", "obstor-post-")
+	if err != nil {
+		return nil, 0, err
 	}
-
-	// Validate form values.
-	if err = validateFormFieldSize(ctx, formValues); err != nil {
-		return nil, "", 0, nil, err
+	size, err := io.Copy(f, io.LimitReader(src, maxSize+1))
+	if err == nil && size > maxSize {
+		err = errDataTooLarge
 	}
-
-	// This means that filename="" was not specified for file key and Go has
-	// an ugly way of handling this situation. Refer here
-	// https://golang.org/src/mime/multipart/formdata.go#L61
-	if len(form.File) == 0 {
-		var b = &bytes.Buffer{}
-		for _, v := range formValues["File"] {
-			b.WriteString(v)
-		}
-		fileSize = int64(b.Len())
-		filePart = io.NopCloser(b)
-		return filePart, fileName, fileSize, formValues, nil
+	if err == nil {
+		_, err = f.Seek(0, io.SeekStart)
 	}
-
-	// Iterator until we find a valid File field and break
-	for k, v := range form.File {
-		canonicalFormName := http.CanonicalHeaderKey(k)
-		if canonicalFormName == "File" {
-			if len(v) == 0 {
-				logger.LogIf(ctx, errInvalidArgument)
-				return nil, "", 0, nil, errInvalidArgument
-			}
-			// Fetch fileHeader which has the uploaded file information
-			fileHeader := v[0]
-			// Set filename
-			fileName = fileHeader.Filename
-			// Open the uploaded part
-			filePart, err = fileHeader.Open()
-			if err != nil {
-				logger.LogIf(ctx, err)
-				return nil, "", 0, nil, err
-			}
-			// Compute file size
-			fileSize, err = filePart.(io.Seeker).Seek(0, 2)
-			if err != nil {
-				logger.LogIf(ctx, err)
-				return nil, "", 0, nil, err
-			}
-			// Reset Seek to the beginning
-			_, err = filePart.(io.Seeker).Seek(0, 0)
-			if err != nil {
-				logger.LogIf(ctx, err)
-				return nil, "", 0, nil, err
-			}
-			// File found and ready for reading
-			break
-		}
+	if err != nil {
+		_ = f.Close()
+		_ = os.Remove(f.Name())
+		return nil, 0, err
 	}
-	return filePart, fileName, fileSize, formValues, nil
+	return f, size, nil
 }
 
 // Log headers and body.

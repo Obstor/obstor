@@ -20,6 +20,7 @@ package json
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"io"
 	"runtime"
 	"sync"
@@ -117,11 +118,21 @@ func (r *PReader) nextSplit(skip int, dst []byte) ([]byte, error) {
 			return dst, io.EOF
 		}
 	}
-	// Read until next line.
-	in, err := r.buf.ReadBytes('\n')
-	dst = append(dst, in...)
-	return dst, err
+	// Read one line within the record size limit.
+	for {
+		in, err := r.buf.ReadSlice('\n')
+		dst = append(dst, in...)
+		if err != bufio.ErrBufferFull {
+			return dst, err
+		}
+		if len(dst)-skip > jsonMaxLineSize {
+			return dst, errors.New("json: line too long")
+		}
+	}
 }
+
+// Caps JSON records at the same size as CSV records.
+const jsonMaxLineSize = 10 << 20
 
 // jsonSplitSize is the size of each block.
 // Blocks will read this much and find the first following newline.

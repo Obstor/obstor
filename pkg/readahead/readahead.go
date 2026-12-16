@@ -95,15 +95,15 @@ func NewReadCloserSize(rc io.ReadCloser, buffers, bufSize int) (io.ReadCloser, e
 func (ra *reader) fill(r io.Reader, buffers, bufSize int) {
 	defer close(ra.bufs)
 
-	// Pre-allocate a pool of byte slices that rotate through the channel.
-	pool := make([][]byte, buffers)
+	// Reserve two extra buffers for Read and the pending fill.
+	pool := make([][]byte, buffers+2)
 	for i := range pool {
 		pool[i] = make([]byte, bufSize)
 	}
 
 	idx := 0
 	for {
-		buf := pool[idx%buffers]
+		buf := pool[idx%len(pool)]
 		n, err := io.ReadFull(r, buf)
 
 		// Send whatever we got, even on error.

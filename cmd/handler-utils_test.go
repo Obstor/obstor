@@ -22,6 +22,7 @@ import (
 	"context"
 	"encoding/xml"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/textproto"
 	"os"
@@ -93,41 +94,40 @@ func TestIsValidLocationContraint(t *testing.T) {
 	}
 }
 
-// Test validate form field size.
-func TestValidateFormFieldSize(t *testing.T) {
-	testCases := []struct {
-		header http.Header
-		err    error
-	}{
-		// Empty header returns error as nil,
-		{
-			header: nil,
-			err:    nil,
-		},
-		// Valid header returns error as nil.
-		{
-			header: http.Header{
-				"Content-Type": []string{"image/png"},
-			},
-			err: nil,
-		},
-		// Invalid header value > maxFormFieldSize+1
-		{
-			header: http.Header{
-				"Garbage": []string{strings.Repeat("a", int(maxFormFieldSize)+1)},
-			},
-			err: errSizeUnexpected,
-		},
+// Bound form fields and return the file part unread.
+func TestReadPostPolicyForm(t *testing.T) {
+	build := func(fields [][2]string) *multipart.Reader {
+		var buf bytes.Buffer
+		w := multipart.NewWriter(&buf)
+		for _, f := range fields {
+			if f[0] == "file" {
+				fw, _ := w.CreateFormFile("file", "upload.txt")
+				_, _ = fw.Write([]byte(f[1]))
+				continue
+			}
+			_ = w.WriteField(f[0], f[1])
+		}
+		_ = w.Close()
+		return multipart.NewReader(&buf, w.Boundary())
 	}
 
-	// Run validate form field size check under all test cases.
-	for i, testCase := range testCases {
-		err := validateFormFieldSize(context.Background(), testCase.header)
-		if err != nil {
-			if err.Error() != testCase.err.Error() {
-				t.Errorf("Test %d: Expected error %s, got %s", i+1, testCase.err, err)
-			}
-		}
+	part, values, err := readPostPolicyForm(build([][2]string{{"key", "a.txt"}, {"file", "body"}, {"policy", "late"}}))
+	if err != nil || part == nil {
+		t.Fatalf("expected file part, got %v %v", part, err)
+	}
+	if values.Get("Key") != "a.txt" || values.Get("Policy") != "" || part.FileName() != "upload.txt" {
+		t.Fatalf("unexpected form values: %v", values)
+	}
+	if body, _ := io.ReadAll(part); string(body) != "body" {
+		t.Fatalf("file part was consumed: %q", body)
+	}
+
+	if part, _, err = readPostPolicyForm(build([][2]string{{"key", "a.txt"}})); err != nil || part != nil {
+		t.Fatalf("expected no file part, got %v %v", part, err)
+	}
+	big := strings.Repeat("a", int(maxFormFieldSize)+1)
+	if _, _, err = readPostPolicyForm(build([][2]string{{"key", big}, {"file", "body"}})); err != errSizeUnexpected {
+		t.Fatalf("oversized field: expected errSizeUnexpected, got %v", err)
 	}
 }
 

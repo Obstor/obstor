@@ -77,19 +77,11 @@ public class EnableVersioning {
   public static void main(String[] args)
       throws IOException, NoSuchAlgorithmException, InvalidKeyException {
     try {
-      /* demo.obstor.net for test and development. */
       ObstorClient obstorClient =
           ObstorClient.builder()
-              .endpoint("https://demo.obstor.net")
-              .credentials("Q3AM3UQ867SPQQA43P2F", "zuf+tfteSlswRu7BJ86wekitnifILbZam1KYY3TG")
+              .endpoint("https://obstor.example.com")
+              .credentials("YOUR-ACCESSKEY", "YOUR-SECRETACCESSKEY")
               .build();
-
-      /* Amazon S3: */
-      // ObstorClient obstorClient =
-      //     ObstorClient.builder()
-      //         .endpoint("https://s3.amazonaws.com")
-      //         .credentials("YOUR-ACCESSKEY", "YOUR-SECRETACCESSKEY")
-      //         .build();
 
       // Enable versioning on 'my-bucketname'.
       obstorClient.enableVersioning(EnableVersioningArgs.builder().bucket("my-bucketname").build());
@@ -111,19 +103,11 @@ public class IsVersioningEnabled {
   public static void main(String[] args)
       throws IOException, NoSuchAlgorithmException, InvalidKeyException {
     try {
-      /* demo.obstor.net for test and development. */
       ObstorClient obstorClient =
           ObstorClient.builder()
-              .endpoint("https://demo.obstor.net")
-              .credentials("Q3AM3UQ867SPQQA43P2F", "zuf+tfteSlswRu7BJ86wekitnifILbZam1KYY3TG")
+              .endpoint("https://obstor.example.com")
+              .credentials("YOUR-ACCESSKEY", "YOUR-SECRETACCESSKEY")
               .build();
-
-      /* Amazon S3: */
-      // ObstorClient obstorClient =
-      //     ObstorClient.builder()
-      //         .endpoint("https://s3.amazonaws.com")
-      //         .credentials("YOUR-ACCESSKEY", "YOUR-SECRETACCESSKEY")
-      //         .build();
 
       // Create bucket 'my-bucketname' if it doesn`t exist.
       if (!obstorClient.bucketExists(BucketExistsArgs.builder().bucket("my-bucketname").build())) {

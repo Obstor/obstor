@@ -18,7 +18,9 @@
 package wildcard_test
 
 import (
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/obstor/obstor/pkg/wildcard"
 )
@@ -539,5 +541,21 @@ func TestMatchSimple(t *testing.T) {
 		if testCase.matched != actualResult {
 			t.Errorf("Test %d: Expected the result to be `%v`, but instead found it to be `%v`", i+1, testCase.matched, actualResult)
 		}
+	}
+}
+
+// Bound matching time and handle '?' against an empty name.
+func TestMatchWorstCase(t *testing.T) {
+	name := strings.Repeat("a", 4096)
+	pattern := strings.Repeat("*a", 24) + "*b"
+	start := time.Now()
+	if wildcard.Match(pattern, name) || wildcard.MatchSimple(pattern, name) {
+		t.Fatal("pattern must not match")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("match took %v", elapsed)
+	}
+	if wildcard.MatchSimple("a?", "a") || wildcard.Match("a?", "a") {
+		t.Fatal("'?' must need one character")
 	}
 }

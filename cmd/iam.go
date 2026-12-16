@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -765,7 +766,7 @@ func (sys *IAMSys) SetPolicy(policyName string, p iampolicy.Policy) error {
 		return errServerNotInitialized
 	}
 
-	if p.IsEmpty() || policyName == "" {
+	if p.IsEmpty() || !auth.IsNameSafe(policyName) {
 		return errInvalidArgument
 	}
 
@@ -1153,7 +1154,15 @@ func (sys *IAMSys) NewServiceAccount(ctx context.Context, parentUser string, gro
 	)
 
 	if len(opts.accessKey) > 0 {
+		// Require unique access keys across identities.
+		if _, exists := sys.iamUsersMap[opts.accessKey]; exists {
+			return auth.Credentials{}, errIAMActionNotAllowed
+		}
 		cred, err = auth.CreateNewCredentialsWithMetadata(opts.accessKey, opts.secretKey, m, globalActiveCred.SecretKey)
+		if err != nil {
+			// Return a client error for invalid caller-supplied keys.
+			return auth.Credentials{}, AdminError{Code: "XObstorAdminInvalidArgument", Message: err.Error(), StatusCode: http.StatusBadRequest}
+		}
 	} else {
 		cred, err = auth.GetNewCredentialsWithMetadata(m, globalActiveCred.SecretKey)
 	}
@@ -1350,7 +1359,7 @@ func (sys *IAMSys) CreateUser(accessKey string, uinfo madmin.UserInfo) error {
 	defer sys.store.unlock()
 
 	cr, ok := sys.iamUsersMap[accessKey]
-	if cr.IsTemp() && ok {
+	if ok && (cr.IsTemp() || cr.IsServiceAccount()) {
 		return errIAMActionNotAllowed
 	}
 
@@ -1407,6 +1416,10 @@ func (sys *IAMSys) SetUserSecretKey(accessKey string, secretKey string) error {
 }
 
 func (sys *IAMSys) loadUserFromStore(accessKey string) {
+	// Require a path-safe access key before reading IAM storage.
+	if !auth.IsNameSafe(accessKey) {
+		return
+	}
 	sys.store.lock()
 	// If user is already found proceed.
 	if _, found := sys.iamUsersMap[accessKey]; !found {
@@ -1496,7 +1509,7 @@ func (sys *IAMSys) AddUsersToGroup(group string, members []string) error {
 		return errServerNotInitialized
 	}
 
-	if group == "" {
+	if !auth.IsNameSafe(group) {
 		return errInvalidArgument
 	}
 
@@ -1728,6 +1741,9 @@ func (sys *IAMSys) ListGroups() (r []string, err error) {
 func (sys *IAMSys) PolicyDBSet(name, policy string, isGroup bool) error {
 	if !sys.Initialized() {
 		return errServerNotInitialized
+	}
+	if !auth.IsNameSafe(name) {
+		return errInvalidArgument
 	}
 
 	sys.store.lock()
@@ -2119,6 +2135,11 @@ func (sys *IAMSys) IsAllowedSTS(args iampolicy.Args, parentUser string) bool {
 	sys.store.rlock()
 	defer sys.store.runlock()
 
+	// Check parent status for temporary credentials.
+	if parent, found := sys.iamUsersMap[parentUser]; found && parent.Status == auth.AccountOff {
+		return false
+	}
+
 	// If policy is available for given user, check the policy.
 	mp, ok := sys.iamUserPolicyMap[args.AccountName]
 	if !ok {
@@ -2131,6 +2152,15 @@ func (sys *IAMSys) IsAllowedSTS(args iampolicy.Args, parentUser string) bool {
 		// policy of args.AccountName which server remembers.
 		// if not reject such requests.
 		return false
+	}
+
+	// Apply current user policies to AssumeRole credentials.
+	if parent, found := sys.iamUsersMap[parentUser]; found && !parent.IsTemp() && !parent.IsServiceAccount() {
+		current, err := sys.policyDBGet(parentUser, false)
+		if err != nil || len(current) == 0 {
+			return false
+		}
+		policies = set.CreateStringSet(current...)
 	}
 
 	var availablePolicies []iampolicy.Policy
@@ -2180,6 +2210,44 @@ func (sys *IAMSys) IsAllowedSTS(args iampolicy.Args, parentUser string) bool {
 	// Sub policy not set, this is most common since subPolicy
 	// is optional, use the inherited policies.
 	return combinedPolicy.IsAllowed(args)
+}
+
+// Check held policies or policy creation rights.
+func (sys *IAMSys) canGrantPolicies(args iampolicy.Args, policyNames []string) bool {
+	args.Action = iampolicy.CreatePolicyAdminAction
+	if args.IsOwner || sys.IsAllowed(args) {
+		return true
+	}
+	holder := args.AccountName
+	if cred, ok := sys.GetUser(holder); ok && cred.ParentUser != "" {
+		holder = cred.ParentUser
+	}
+	held, err := sys.PolicyDBGet(holder, false, args.Groups...)
+	if err != nil {
+		return false
+	}
+	have := set.CreateStringSet(held...)
+	for _, name := range policyNames {
+		if !have.Contains(name) {
+			return false
+		}
+	}
+	return true
+}
+
+// Check grants for an admin API signer.
+func adminCanGrantPolicies(r *http.Request, cred auth.Credentials, policyNames []string) bool {
+	claims, s3Err := checkClaimsFromToken(r, cred)
+	if s3Err != ErrNone {
+		return false
+	}
+	return globalIAMSys.canGrantPolicies(iampolicy.Args{
+		AccountName:     cred.AccessKey,
+		Groups:          cred.Groups,
+		ConditionValues: getConditionValues(r, "", cred.AccessKey, claims),
+		IsOwner:         cred.AccessKey == globalActiveCred.AccessKey,
+		Claims:          claims,
+	}, policyNames)
 }
 
 // GetCombinedPolicy returns a combined policy combining all policies

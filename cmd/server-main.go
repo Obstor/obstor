@@ -29,6 +29,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -202,6 +203,67 @@ func serverHandleCmdArgs(ctx *cli.Context) {
 func serverHandleEnvVars() {
 	// Handle common environment variables.
 	handleCommonEnvVars()
+
+	if globalActiveCred.IsValid() {
+		return
+	}
+	if globalIsDistErasure {
+		logger.Fatal(errors.New("root credentials are not set"),
+			"Set OBSTOR_ROOT_USER and OBSTOR_ROOT_PASSWORD to the same values on every node")
+	}
+	cred, path, err := loadOrCreateRootCredentials(globalConfigDir.Get())
+	logger.FatalIf(err, "Unable to prepare root credentials, set OBSTOR_ROOT_USER and OBSTOR_ROOT_PASSWORD instead")
+	globalActiveCred, globalRootCredsFile = cred, path
+}
+
+// Path to generated credentials, if any.
+var globalRootCredsFile string
+
+const rootCredsFile = "root-credentials"
+
+// Read or creates local root credentials.
+func loadOrCreateRootCredentials(dir string) (auth.Credentials, string, error) {
+	path := filepath.Join(dir, rootCredsFile)
+	if data, err := os.ReadFile(path); err == nil {
+		kv := map[string]string{}
+		for _, line := range strings.Split(string(data), "\n") {
+			if k, v, ok := strings.Cut(strings.TrimSpace(line), "="); ok {
+				kv[k] = v
+			}
+		}
+		cred, err := auth.CreateCredentials(kv[config.EnvRootUser], kv[config.EnvRootPassword])
+		if err != nil {
+			return cred, path, fmt.Errorf("%s is not usable: %w", path, err)
+		}
+		return cred, path, nil
+	} else if !os.IsNotExist(err) {
+		return auth.Credentials{}, path, err
+	}
+
+	random, err := auth.GetNewCredentials()
+	if err != nil {
+		return auth.Credentials{}, path, err
+	}
+	cred, err := auth.CreateCredentials(auth.DefaultAccessKey, random.SecretKey)
+	if err != nil {
+		return cred, path, err
+	}
+	if err = os.MkdirAll(dir, 0700); err != nil {
+		return cred, path, err
+	}
+	content := fmt.Sprintf("%s=%s\n%s=%s\n", config.EnvRootUser, cred.AccessKey, config.EnvRootPassword, cred.SecretKey)
+	// Fail if another process created this file first.
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return cred, path, err
+	}
+	if _, err = f.WriteString(content); err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return cred, path, err
 }
 
 var globalHealStateLK sync.RWMutex
@@ -523,7 +585,7 @@ func serverMain(ctx *cli.Context) {
 		frontendProxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
 			w.WriteHeader(http.StatusBadGateway)
 		}
-		frontendServer := xhttp.NewServer([]string{globalFrontendAddr}, frontendProxy, getCert)
+		frontendServer := xhttp.NewServer([]string{globalFrontendAddr}, consoleSecurityHeaders(http.MaxBytesHandler(frontendProxy, 8<<20)), getCert)
 		frontendServer.BaseContext = func(listener net.Listener) context.Context {
 			return GlobalContext
 		}
@@ -567,6 +629,7 @@ func serverMain(ctx *cli.Context) {
 
 	initBackgroundExpiry(GlobalContext, newObject)
 	initDataScanner(GlobalContext, newObject)
+	initDedupSweep(GlobalContext, newObject)
 
 	if err = initServer(GlobalContext, newObject); err != nil {
 		var cerr config.Err
@@ -610,9 +673,8 @@ func serverMain(ctx *cli.Context) {
 	// Prints the formatted startup message, if err is not nil then it prints additional information as well.
 	printStartupMessage(getAPIEndpoints(), err)
 
-	if globalActiveCred.Equal(auth.DefaultCredentials) {
-		msg := fmt.Sprintf("Detected default credentials '%s', please change the credentials immediately using 'OBSTOR_ROOT_USER' and 'OBSTOR_ROOT_PASSWORD'", globalActiveCred)
-		logger.StartupMessage(color.RedBold(msg))
+	if globalRootCredsFile != "" {
+		logger.StartupMessage(color.RedBold(fmt.Sprintf("Root credentials were generated and saved in %s (read them with: cat %s). Set OBSTOR_ROOT_USER and OBSTOR_ROOT_PASSWORD to use your own.", globalRootCredsFile, globalRootCredsFile)))
 	}
 
 	<-globalOSSignalCh

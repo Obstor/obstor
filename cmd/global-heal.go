@@ -161,6 +161,8 @@ func (er *erasureObjects) healErasureSet(ctx context.Context, buckets []BucketIn
 	bgSeq := mustGetHealSequence(ctx)
 	buckets = append(buckets, BucketInfo{
 		Name: pathJoin(obstorMetaBucket, obstorConfigPrefix),
+	}, BucketInfo{
+		Name: pathJoin(obstorMetaBucket, dedupPrefix),
 	})
 
 	// Try to pro-actively heal backend-encrypted file.

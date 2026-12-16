@@ -28,6 +28,7 @@ import (
 // Config represents the compression settings.
 type Config struct {
 	Enabled        bool     `json:"enabled"`
+	Algorithm      string   `json:"algorithm"`
 	AllowEncrypted bool     `json:"allow_encryption"`
 	Extensions     []string `json:"extensions"`
 	MimeTypes      []string `json:"mime-types"`
@@ -36,18 +37,29 @@ type Config struct {
 // Compression environment variables
 const (
 	Extensions     = "extensions"
+	Algorithm      = "algorithm"
 	AllowEncrypted = "allow_encryption"
 	MimeTypes      = "mime_types"
 
 	EnvCompressState           = "OBSTOR_COMPRESS_ENABLE"
+	EnvCompressAlgorithm       = "OBSTOR_COMPRESS_ALGORITHM"
 	EnvCompressAllowEncryption = "OBSTOR_COMPRESS_ALLOW_ENCRYPTION"
 	EnvCompressExtensions      = "OBSTOR_COMPRESS_EXTENSIONS"
 	EnvCompressMimeTypes       = "OBSTOR_COMPRESS_MIME_TYPES"
 
-	// Include-list for compression.
-	DefaultExtensions = ".txt,.log,.csv,.json,.tar,.xml,.bin"
-	DefaultMimeTypes  = "text/*,application/json,application/xml,binary/octet-stream"
+	// Empty include lists make all objects eligible for compression.
+	DefaultExtensions = ""
+	DefaultMimeTypes  = ""
+
+	// Algorithms.
+	S2   = "s2"
+	Zstd = "zstd"
 )
+
+// ValidAlgorithm checks for a supported compression algorithm.
+func ValidAlgorithm(a string) bool {
+	return a == S2 || a == Zstd
+}
 
 // DefaultKVS - default KV config for compression settings
 var (
@@ -59,6 +71,10 @@ var (
 		config.KV{
 			Key:   AllowEncrypted,
 			Value: config.EnableOff,
+		},
+		config.KV{
+			Key:   Algorithm,
+			Value: S2,
 		},
 		config.KV{
 			Key:   Extensions,
@@ -113,6 +129,14 @@ func LookupConfig(kvs config.KVS) (Config, error) {
 	cfg.AllowEncrypted, err = config.ParseBool(allowEnc)
 	if err != nil {
 		return cfg, err
+	}
+
+	cfg.Algorithm = env.Get(EnvCompressAlgorithm, kvs.Get(Algorithm))
+	if cfg.Algorithm == "" {
+		cfg.Algorithm = S2
+	}
+	if !ValidAlgorithm(cfg.Algorithm) {
+		return cfg, fmt.Errorf("invalid %s value %q: want %s or %s", EnvCompressAlgorithm, cfg.Algorithm, S2, Zstd)
 	}
 
 	compressExtensions := env.Get(EnvCompressExtensions, kvs.Get(Extensions))

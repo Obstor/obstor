@@ -14,14 +14,14 @@
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.10",
-    "@iconify/json": "^2.2.567",
+    "@biomejs/biome": "^2.6.11",
+    "@iconify/json": "^2.2.569",
     "@iconify/tailwind4": "^1.2.3",
     "@tailwindcss/postcss": "^4.3.5",
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
-    "postcss": "^8.5.34",
+    "postcss": "^8.5.35",
     "tailwindcss": "^4.3.5",
     "typescript": "^7.0.2"
   }

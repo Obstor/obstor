@@ -93,7 +93,7 @@ export function byteTicks(max: number, count = 4): Tick[] {
 function compactCount(v: number): string {
   if (v >= 1e9) return `${Number((v / 1e9).toFixed(1))}B`;
   if (v >= 1e6) return `${Number((v / 1e6).toFixed(1))}M`;
-  if (v >= 1e3) return `${Number((v / 1e3).toFixed(1))}K`;
+  if (v >= 1e3) return `${Number((v / 1e3).toFixed(1))}k`;
   return String(v);
 }
 

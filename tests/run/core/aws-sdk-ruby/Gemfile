@@ -2,5 +2,5 @@ source 'https://rubygems.org'
 ruby '>= 2.7'
 
 # Keep test dependencies locked across supported Ubuntu images.
-gem 'aws-sdk-s3', '1.221.0'
+gem 'aws-sdk-s3', '1.248.1'
 gem 'multipart_body', '0.2.1'

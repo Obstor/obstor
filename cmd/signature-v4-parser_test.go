@@ -200,8 +200,7 @@ func TestParseCredentialHeader(t *testing.T) {
 			expectedErrCode: ErrNone,
 		},
 		// Test Case - 10.
-		// Test case with right inputs -> AccessKey contains `/`. See minio/#6443
-		// "aws4_request" is the valid request version.
+		// Reject an access key containing a path separator.
 		{
 			inputCredentialStr: generateCredentialStr(
 				"LOCALKEY/DEV/1",
@@ -209,28 +208,21 @@ func TestParseCredentialHeader(t *testing.T) {
 				"us-west-1",
 				"s3",
 				"aws4_request"),
-			expectedCredentials: generateCredentials(
-				t,
-				"LOCALKEY/DEV/1",
-				sampleTimeStr,
-				"us-west-1",
-				"s3",
-				"aws4_request"),
-			expectedErrCode: ErrNone,
+			expectedErrCode: ErrInvalidAccessKeyID,
 		},
 		// Test Case - 11.
 		// Test case with right inputs -> AccessKey contains `=`. See minio/#7376
 		// "aws4_request" is the valid request version.
 		{
 			inputCredentialStr: generateCredentialStr(
-				"LOCALKEY/DEV/1=",
+				"LOCALKEYDEV1=",
 				sampleTimeStr,
 				"us-west-1",
 				"s3",
 				"aws4_request"),
 			expectedCredentials: generateCredentials(
 				t,
-				"LOCALKEY/DEV/1=",
+				"LOCALKEYDEV1=",
 				sampleTimeStr,
 				"us-west-1",
 				"s3",

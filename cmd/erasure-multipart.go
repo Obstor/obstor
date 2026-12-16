@@ -884,6 +884,14 @@ func (er erasureObjects) CompleteMultipartUpload(ctx context.Context, bucket str
 	}
 	defer lk.Unlock()
 
+	// Recheck this pool while holding the object write lock.
+	if opts.NoOverwrite {
+		_, err := er.getObjectInfo(ctx, bucket, object, ObjectOptions{})
+		if err = checkNoOverwrite(err); err != nil {
+			return oi, err
+		}
+	}
+
 	// Rename the multipart object to final location.
 	if onlineDisks, err = renameData(ctx, onlineDisks, obstorMetaMultipartBucket, uploadIDPath,
 		partsMetadata, bucket, object, writeQuorum); err != nil {

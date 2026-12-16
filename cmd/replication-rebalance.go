@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 
 	"github.com/obstor/obstor/cmd/logger"
 	"github.com/obstor/obstor/pkg/placement"
@@ -90,8 +89,15 @@ func (s *erasureSets) rebalanceVersion(ctx context.Context, bucket, object, vers
 			return disks[d].RenameData(ctx, obstorMetaTmpBucket, tmpID, fi, bucket, object)
 		}, i)
 	}
-	if err := reduceWriteQuorumErrs(ctx, g.Wait(), objectOpIgnoredErrs, placement.WriteQuorum(len(want))); err != nil {
+	werrs := g.Wait()
+	if err := reduceWriteQuorumErrs(ctx, werrs, objectOpIgnoredErrs, placement.WriteQuorum(len(want))); err != nil {
 		return err
+	}
+	// Keep old copies until every target holds a verified copy.
+	for i, err := range werrs {
+		if err != nil {
+			return fmt.Errorf("copy to disk %d failed, copies outside the new placement were kept: %w", want[i], err)
+		}
 	}
 
 	keep := make(map[int]bool, len(want))
@@ -110,27 +116,35 @@ func (s *erasureSets) rebalanceVersion(ctx context.Context, bucket, object, vers
 	return nil
 }
 
-// copyParts streams raw part files to temporary storage on dst.
+// copyParts stages part files from a verified replica.
 func copyParts(ctx context.Context, disks []StorageAPI, holders []int, dst StorageAPI, bucket, object, tmpID string, fi FileInfo) error {
+	var err error = errDiskNotFound
+	for _, h := range holders {
+		if disks[h] == nil {
+			continue
+		}
+		if err = copyPartsFrom(ctx, disks[h], dst, bucket, object, tmpID, fi); err == nil {
+			if err = dst.VerifyFile(ctx, obstorMetaTmpBucket, tmpID, fi); err == nil {
+				return nil
+			}
+		}
+		_ = dst.Delete(ctx, obstorMetaTmpBucket, tmpID, true)
+	}
+	return err
+}
+
+// copyPartsFrom stages all part files of a version on dst.
+func copyPartsFrom(ctx context.Context, src, dst StorageAPI, bucket, object, tmpID string, fi FileInfo) error {
 	for _, part := range fi.Parts {
 		algo := fi.Erasure.GetChecksumInfo(part.Number).Algorithm
 		size := bitrotShardFileSize(part.Size, fi.Erasure.ShardSize(), algo)
 		name := fmt.Sprintf("part.%d", part.Number)
-		var err error = errDiskNotFound
-		for _, h := range holders {
-			if disks[h] == nil {
-				continue
-			}
-			var rc io.ReadCloser
-			if rc, err = disks[h].ReadFileStream(ctx, bucket, pathJoin(object, fi.DataDir, name), 0, size); err != nil {
-				continue
-			}
-			err = dst.CreateFile(ctx, obstorMetaTmpBucket, pathJoin(tmpID, fi.DataDir, name), size, rc)
-			rc.Close()
-			if err == nil {
-				break
-			}
+		rc, err := src.ReadFileStream(ctx, bucket, pathJoin(object, fi.DataDir, name), 0, size)
+		if err != nil {
+			return err
 		}
+		err = dst.CreateFile(ctx, obstorMetaTmpBucket, pathJoin(tmpID, fi.DataDir, name), size, rc)
+		rc.Close()
 		if err != nil {
 			return err
 		}

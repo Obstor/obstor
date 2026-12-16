@@ -739,6 +739,13 @@ func (er erasureObjects) putObject(ctx context.Context, bucket string, object st
 		defer lk.Unlock()
 	}
 
+	if opts.NoOverwrite {
+		_, err := er.getObjectInfo(ctx, bucket, object, ObjectOptions{})
+		if err = checkNoOverwrite(err); err != nil {
+			return ObjectInfo{}, err
+		}
+	}
+
 	for i, w := range writers {
 		if w == nil {
 			onlineDisks[i] = nil
@@ -758,6 +765,11 @@ func (er erasureObjects) putObject(ctx context.Context, bucket string, object st
 	}
 	if opts.UserDefined["etag"] == "" {
 		opts.UserDefined["etag"] = r.MD5CurrentHexString()
+	}
+	if opts.TrailingChecksum != nil {
+		if v := opts.TrailingChecksum(); v != "" {
+			opts.UserDefined[checksumMetaKey] = v
+		}
 	}
 
 	// Guess content-type from the extension if possible.
@@ -1004,6 +1016,16 @@ func (er erasureObjects) DeleteObject(ctx context.Context, bucket, object string
 		return ObjectInfo{}, err
 	}
 	defer lk.Unlock()
+
+	if !opts.OlderThan.IsZero() {
+		oi, err := er.getObjectInfo(ctx, bucket, object, ObjectOptions{})
+		if err != nil {
+			return ObjectInfo{}, err
+		}
+		if !oi.ModTime.Before(opts.OlderThan) {
+			return ObjectInfo{}, PreConditionFailed{}
+		}
+	}
 
 	storageDisks := er.getDisks()
 	writeQuorum := len(storageDisks)/2 + 1

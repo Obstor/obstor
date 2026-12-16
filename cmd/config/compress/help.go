@@ -23,6 +23,12 @@ import "github.com/obstor/obstor/cmd/config"
 var (
 	Help = config.HelpKVS{
 		config.HelpKV{
+			Key:         Algorithm,
+			Description: `compression algorithm, "s2" for throughput or "zstd" for ratio`,
+			Optional:    true,
+			Type:        "string",
+		},
+		config.HelpKV{
 			Key:         Extensions,
 			Description: `comma separated file extensions e.g. ".txt,.log,.csv"`,
 			Optional:    true,

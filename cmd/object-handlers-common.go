@@ -276,3 +276,19 @@ func setPutObjHeaders(w http.ResponseWriter, objInfo ObjectInfo, delete bool) {
 		}
 	}
 }
+
+// noOverwriteRequested checks for If-None-Match: *.
+func noOverwriteRequested(r *http.Request) (bool, error) {
+	// If-Match needs compare-and-swap under the write lock.
+	if r.Header.Get(xhttp.IfMatch) != "" {
+		return false, NotImplemented{}
+	}
+	switch v := r.Header.Get(xhttp.IfNoneMatch); {
+	case v == "":
+		return false, nil
+	case v != "*" || globalIsBackend:
+		// Reject conditional writes on backends without atomic checks.
+		return false, NotImplemented{}
+	}
+	return true, nil
+}

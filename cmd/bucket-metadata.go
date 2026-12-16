@@ -51,6 +51,8 @@ const (
 
 	bucketProtocolConfigFile = "protocol.json"
 	bucketReplicaPolicyFile  = "replica-policy"
+	bucketCompressionFile    = "compression"
+	bucketCompressionOff     = "off"
 	bucketMetadataFile       = ".metadata.bin"
 	bucketMetadataFormat     = 1
 	bucketMetadataVersion    = 1
@@ -84,6 +86,7 @@ type BucketMetadata struct {
 	BucketTargetsConfigJSON     []byte
 	BucketTargetsConfigMetaJSON []byte
 	ReplicaPolicy               string // "" inherits the cluster default
+	Compression                 string // "" inherits the server config, else "off", "s2", "zstd" or "dedup"
 
 	// Unexported fields. Must be updated atomically.
 	policyConfig           *policy.Policy

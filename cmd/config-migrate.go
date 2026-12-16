@@ -23,7 +23,6 @@ import (
 	"fmt"
 	"os"
 	"path"
-	"strings"
 	"unicode/utf8"
 
 	"github.com/obstor/obstor/cmd/config"
@@ -246,8 +245,6 @@ func migrateV29ToV30ObstorSys(objAPI ObjectLayer) error {
 	cfg.Version = "30"
 	// Init compression config.For future migration, Compression config needs to be copied over from previous version.
 	cfg.Compression.Enabled = false
-	cfg.Compression.Extensions = strings.Split(compress.DefaultExtensions, config.ValueSeparator)
-	cfg.Compression.MimeTypes = strings.Split(compress.DefaultMimeTypes, config.ValueSeparator)
 
 	if err = saveServerConfig(GlobalContext, objAPI, cfg); err != nil {
 		return fmt.Errorf("failed to migrate config from ‘29’ to ‘30’. %w", err)

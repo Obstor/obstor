@@ -54,6 +54,9 @@ type SelectStatement struct {
 // ParseSelectStatement - parses a select query from the given string
 // and analyzes it.
 func ParseSelectStatement(s string) (stmt SelectStatement, err error) {
+	if nestingTooDeep(s) {
+		return stmt, errQueryParseFailure(errors.New("expression is nested too deeply"))
+	}
 	var selectAST Select
 	err = SQLParser.ParseString(s, &selectAST)
 	if err != nil {
@@ -310,4 +313,29 @@ func (e *SelectStatement) LimitReached() bool {
 		return false
 	}
 	return e.outputCount >= e.limitValue
+}
+
+// maxNesting caps parenthesis depth to bound parser backtracking.
+const maxNesting = 8
+
+// nestingTooDeep checks parenthesis depth outside quoted text.
+func nestingTooDeep(s string) bool {
+	depth, quote := 0, rune(0)
+	for _, c := range s {
+		switch {
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			}
+		case c == '\'' || c == '"' || c == '`':
+			quote = c
+		case c == '(':
+			if depth++; depth > maxNesting {
+				return true
+			}
+		case c == ')' && depth > 0:
+			depth--
+		}
+	}
+	return false
 }

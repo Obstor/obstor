@@ -67,8 +67,6 @@ func testAuthenticate(authType string, t *testing.T) {
 		switch authType {
 		case "web":
 			_, err = authenticateWeb(testCase.accessKey, testCase.secretKey)
-		case "url":
-			_, err = authenticateURL(testCase.accessKey, testCase.secretKey)
 		}
 
 		if testCase.expectedErr != nil {
@@ -86,10 +84,6 @@ func testAuthenticate(authType string, t *testing.T) {
 
 func TestAuthenticateWeb(t *testing.T) {
 	testAuthenticate("web", t)
-}
-
-func TestAuthenticateURL(t *testing.T) {
-	testAuthenticate("url", t)
 }
 
 // Tests web request authenticator.

@@ -79,8 +79,8 @@ func isRequestPostPolicySignatureV4(r *http.Request) bool {
 
 // Verify if the request has AWS Streaming Signature Version '4'. This is only valid for 'PUT' operation.
 func isRequestSignStreamingV4(r *http.Request) bool {
-	return r.Header.Get(xhttp.AmzContentSha256) == streamingContentSHA256 &&
-		r.Method == http.MethodPut
+	v := r.Header.Get(xhttp.AmzContentSha256)
+	return (v == streamingContentSHA256 || v == streamingContentSHA256Trailer) && r.Method == http.MethodPut
 }
 
 // Authorization type.
@@ -631,6 +631,10 @@ func isPutRetentionAllowed(bucketName, objectName string, retDays int, retDate t
 // call verifies bucket policies and IAM policies, supports multi user
 // checks etc.
 func isPutActionAllowed(ctx context.Context, atype authType, bucketName, objectName string, r *http.Request, action iampolicy.Action) (s3Err APIErrorCode) {
+	// Per-bucket S3 API feature toggle
+	if !IsBucketS3Enabled(bucketName) {
+		return ErrAccessDenied
+	}
 	var cred auth.Credentials
 	var owner bool
 	switch atype {

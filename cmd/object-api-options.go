@@ -19,7 +19,7 @@ package cmd
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -141,25 +141,14 @@ func delOpts(ctx context.Context, r *http.Request, bucket, object string) (opts 
 // Get ObjectOptions for PUT calls from encryption headers and metadata
 func putOpts(ctx context.Context, r *http.Request, bucket, object string, metadata map[string]string) (opts ObjectOptions, err error) {
 	versioned := globalBucketVersioningSys.Enabled(bucket)
-	vid := strings.TrimSpace(r.URL.Query().Get(xhttp.VersionID))
-	if vid != "" && vid != nullVersionID {
-		_, err := uuid.Parse(vid)
-		if err != nil {
-			logger.LogIf(ctx, err)
-			return opts, InvalidVersionID{
-				Bucket:    bucket,
-				Object:    object,
-				VersionID: vid,
-			}
-		}
-		if !versioned {
-			return opts, InvalidArgument{
-				Bucket: bucket,
-				Object: object,
-				Err:    fmt.Errorf("versionID specified %s, but versioning not enabled on  %s", opts.VersionID, bucket),
-			}
+	if strings.TrimSpace(r.URL.Query().Get(xhttp.VersionID)) != "" {
+		return opts, InvalidArgument{
+			Bucket: bucket,
+			Object: object,
+			Err:    errors.New("versionId is not allowed on a write request"),
 		}
 	}
+	vid := ""
 	mtime := UTCNow()
 
 	// In the case of multipart custom format, the metadata needs to be checked in addition to header to see if it

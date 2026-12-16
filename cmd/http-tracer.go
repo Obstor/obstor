@@ -152,7 +152,7 @@ func WebTrace(ri *jsonrpc.RequestInfo) trace.Info {
 		Headers:  reqHeaders,
 	}
 
-	rw, ok := w.(*logger.ResponseWriter)
+	rw, ok := logger.RecordingWriter(w)
 	if ok {
 		rs := trace.ResponseInfo{
 			Time:       time.Now().UTC(),

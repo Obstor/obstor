@@ -37,9 +37,6 @@ const (
 
 	// Inter-node JWT token expiry is 15 minutes.
 	defaultInterNodeJWTExpiry = 15 * time.Minute
-
-	// URL JWT token expiry is one minute (might be exposed).
-	defaultURLJWTExpiry = time.Minute
 )
 
 var (
@@ -97,10 +94,6 @@ func authenticateWeb(accessKey, secretKey string) (string, error) {
 	return authenticateJWTUsers(accessKey, secretKey, defaultJWTExpiry)
 }
 
-func authenticateURL(accessKey, secretKey string) (string, error) {
-	return authenticateJWTUsers(accessKey, secretKey, defaultURLJWTExpiry)
-}
-
 // Callback function used for parsing
 func webTokenCallback(claims *xjwt.MapClaims) ([]byte, error) {
 	if claims.AccessKey == globalActiveCred.AccessKey {
@@ -137,8 +130,43 @@ func webTokenAuthenticate(token string) (*xjwt.MapClaims, bool, error) {
 	if err := xjwt.ParseWithClaims(token, claims, webTokenCallback); err != nil {
 		return claims, false, errAuthentication
 	}
+	if err := webTrustedClaims(claims); err != nil || globalWebRevoked.isRevoked(token) {
+		return claims, false, errAuthentication
+	}
 	owner := claims.AccessKey == globalActiveCred.AccessKey
 	return claims, owner, nil
+}
+
+// Use server-issued authorization claims.
+func webTrustedClaims(claims *xjwt.MapClaims) error {
+	if claims.AccessKey == globalActiveCred.AccessKey {
+		return nil
+	}
+	if isTemp, _, err := globalIAMSys.IsTempUser(claims.AccessKey); err == nil && isTemp {
+		return nil
+	}
+	cred, ok := globalIAMSys.GetUser(claims.AccessKey)
+	if !ok {
+		return errInvalidAccessKeyID
+	}
+	trusted := map[string]interface{}{}
+	if cred.IsServiceAccount() {
+		var err error
+		if trusted, err = getClaimsFromToken(cred.SessionToken); err != nil {
+			return err
+		}
+	}
+	for k := range claims.MapClaims {
+		if k != "exp" && k != "accessKey" {
+			delete(claims.MapClaims, k)
+		}
+	}
+	for k, v := range trusted {
+		if k != "exp" && k != "accessKey" {
+			claims.MapClaims[k] = v
+		}
+	}
+	return nil
 }
 
 // Check if the request is authenticated.
@@ -154,6 +182,9 @@ func webRequestAuthenticate(req *http.Request) (*xjwt.MapClaims, bool, error) {
 	}
 	claims := xjwt.NewMapClaims()
 	if err := xjwt.ParseWithClaims(token, claims, webTokenCallback); err != nil {
+		return claims, false, errWebTokenInvalid
+	}
+	if err := webTrustedClaims(claims); err != nil || globalWebRevoked.isRevoked(token) {
 		return claims, false, errWebTokenInvalid
 	}
 	owner := claims.AccessKey == globalActiveCred.AccessKey

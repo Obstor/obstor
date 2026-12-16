@@ -36,7 +36,8 @@ func (actionSet ActionSet) Add(action Action) {
 // Contains - checks given action exists in the action set.
 func (actionSet ActionSet) Contains(action Action) bool {
 	_, found := actionSet[action]
-	return found
+	_, all := actionSet[AllActions]
+	return found || all
 }
 
 // Equals - checks whether given action set is equal to current action set or not.

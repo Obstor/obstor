@@ -18,8 +18,12 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	obstor "github.com/obstor/obstor/cmd"
+	"github.com/obstor/obstor/pkg/event"
 )
 
 func init() {
@@ -518,5 +522,79 @@ func TestSFTPRecordStatus(t *testing.T) {
 	}
 	if !reflect.DeepEqual(*got, want) {
 		t.Fatalf("recorded %+v, want %+v", *got, want)
+	}
+}
+
+// Stop open transfers when a permission recheck fails.
+func TestTransferAccessRecheck(t *testing.T) {
+	old := sftpRecheckInterval
+	sftpRecheckInterval = 0
+	defer func() { sftpRecheckInterval = old }()
+
+	var revoked atomic.Bool
+	check := func() error {
+		if revoked.Load() {
+			return os.ErrPermission
+		}
+		return nil
+	}
+	r := &rangeReaderAt{
+		size: 8,
+		gate: &accessGate{check: check},
+		open: func(off int64) (io.ReadCloser, error) { return io.NopCloser(strings.NewReader("abcdefgh"[off:])), nil },
+	}
+	buf := make([]byte, 4)
+	if _, err := r.ReadAt(buf, 0); err != nil {
+		t.Fatalf("read before revoke: %v", err)
+	}
+	pr, pw := io.Pipe()
+	go io.Copy(io.Discard, pr)
+	done := make(chan error, 1)
+	w := &sftpFileWriter{streamingWriterAt: &streamingWriterAt{w: pw}, gate: &accessGate{check: check}, pw: pw, done: done}
+	if _, err := w.WriteAt([]byte("abcd"), 0); err != nil {
+		t.Fatalf("write before revoke: %v", err)
+	}
+
+	revoked.Store(true)
+	if _, err := r.ReadAt(buf, 4); err != os.ErrPermission {
+		t.Fatalf("read after revoke = %v, want permission error", err)
+	}
+	if _, err := w.WriteAt([]byte("efgh"), 4); err != os.ErrPermission {
+		t.Fatalf("write after revoke = %v, want permission error", err)
+	}
+	done <- nil
+	if err := w.Close(); err != os.ErrPermission {
+		t.Fatalf("close after revoke = %v, want the upload to fail", err)
+	}
+}
+
+// Keep content headers and user metadata only.
+func TestRenameMetadata(t *testing.T) {
+	got := renameMetadata(obstor.ObjectInfo{ContentType: "text/plain", UserDefined: map[string]string{
+		"X-Amz-Meta-Owner": "a", "content-encoding": "gzip", "X-Obstor-Internal-compression": "zstd", "etag": "x",
+	}})
+	want := map[string]string{"X-Amz-Meta-Owner": "a", "content-encoding": "gzip", "content-type": "text/plain"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("metadata = %v, want %v", got, want)
+	}
+}
+
+// SFTP deletes emit S3 removal or delete marker events.
+func TestSFTPDeleteNotification(t *testing.T) {
+	old := sftpNotify
+	defer func() { sftpNotify = old }()
+	var got []string
+	sftpNotify = func(name event.Name, bucket string, oi obstor.ObjectInfo, accessKey, remoteIP string) {
+		got = append(got, name.String()+" "+bucket+"/"+oi.Name+" "+accessKey+" "+remoteIP)
+	}
+	d := &sftpDriver{accessKey: "alice", remoteIP: "203.0.113.5"}
+	d.notifyDelete("bkt", "a.txt", obstor.ObjectInfo{})
+	d.notifyDelete("bkt", "b.txt", obstor.ObjectInfo{DeleteMarker: true})
+	want := []string{
+		"s3:ObjectRemoved:Delete bkt/a.txt alice 203.0.113.5",
+		"s3:ObjectRemoved:DeleteMarkerCreated bkt/b.txt alice 203.0.113.5",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("events = %q, want %q", got, want)
 	}
 }

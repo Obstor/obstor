@@ -23,7 +23,7 @@ Run the following command to run the latest stable image of Obstor on a Docker c
 docker run -p 9000:9000 ghcr.io/obstor/obstor server /data
 ```
 
-The Obstor deployment starts using default root credentials `obstoradmin:obstoradmin`. You can test the deployment using the Obstor Browser, an embedded
+On first start without `OBSTOR_ROOT_USER` and `OBSTOR_ROOT_PASSWORD`, Obstor generates a random root password, prints it in the startup log, and saves it in `~/.obstor/root-credentials`. Multi-node deployments must set both variables on every node. You can test the deployment using the Obstor Browser, an embedded
 web-based object browser built into Obstor Server. Point a web browser running on the host machine to http://127.0.0.1:9000 and log in with the
 root credentials. You can use the Browser to create buckets, upload objects, and browse the contents of the Obstor server.
 
@@ -65,7 +65,7 @@ The following table lists supported architectures. Replace the `wget` URL with t
 | 64-bit PowerPC LE (ppc64le)    | https://dl.pgg.net/packages/obstor/release/linux-ppc64le/obstor |
 | IBM Z-Series (S390X)           | https://dl.pgg.net/packages/obstor/release/linux-s390x/obstor   |
 
-The Obstor deployment starts using default root credentials `obstoradmin:obstoradmin`. You can test the deployment using the Obstor Browser, an embedded
+On first start without `OBSTOR_ROOT_USER` and `OBSTOR_ROOT_PASSWORD`, Obstor generates a random root password, prints it in the startup log, and saves it in `~/.obstor/root-credentials`. Multi-node deployments must set both variables on every node. You can test the deployment using the Obstor Browser, an embedded
 web-based object browser built into Obstor Server. Point a web browser running on the host machine to http://127.0.0.1:9000 and log in with the
 root credentials. You can use the Browser to create buckets, upload objects, and browse the contents of the Obstor server.
 
@@ -93,7 +93,7 @@ Use the following command to run a standalone Obstor server on the Windows host.
 obstor.exe server D:\
 ```
 
-The Obstor deployment starts using default root credentials `obstoradmin:obstoradmin`. You can test the deployment using the Obstor Browser, an embedded
+On first start without `OBSTOR_ROOT_USER` and `OBSTOR_ROOT_PASSWORD`, Obstor generates a random root password, prints it in the startup log, and saves it in `~/.obstor/root-credentials`. Multi-node deployments must set both variables on every node. You can test the deployment using the Obstor Browser, an embedded
 web-based object browser built into Obstor Server. Point a web browser running on the host machine to http://127.0.0.1:9000 and log in with the
 root credentials. You can use the Browser to create buckets, upload objects, and browse the contents of the Obstor server.
 
@@ -114,7 +114,7 @@ Use the following commands to compile and run a standalone Obstor server from so
 GO111MODULE=on go get github.com/obstor/obstor
 ```
 
-The Obstor deployment starts using default root credentials `obstoradmin:obstoradmin`. You can test the deployment using the Obstor Browser, an embedded
+On first start without `OBSTOR_ROOT_USER` and `OBSTOR_ROOT_PASSWORD`, Obstor generates a random root password, prints it in the startup log, and saves it in `~/.obstor/root-credentials`. Multi-node deployments must set both variables on every node. You can test the deployment using the Obstor Browser, an embedded
 web-based object browser built into Obstor Server. Point a web browser running on the host machine to http://127.0.0.1:9000 and log in with the
 root credentials. You can use the Browser to create buckets, upload objects, and browse the contents of the Obstor server.
 

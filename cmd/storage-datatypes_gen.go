@@ -6,12 +6,22 @@ import (
 	"github.com/tinylib/msgp/msgp"
 )
 
+// Size limits for msgp deserialization
+const (
+	z85774f83limitArrays = 131072
+	z85774f83limitMaps   = 131072
+)
+
 // DecodeMsg implements msgp.Decodable
 func (z *DiskInfo) DecodeMsg(dc *msgp.Reader) (err error) {
 	var zb0001 uint32
 	zb0001, err = dc.ReadArrayHeader()
 	if err != nil {
 		err = msgp.WrapError(err)
+		return
+	}
+	if zb0001 > z85774f83limitArrays {
+		err = msgp.ErrLimitExceeded
 		return
 	}
 	if zb0001 != 12 {
@@ -267,6 +277,10 @@ func (z *DiskMetrics) DecodeMsg(dc *msgp.Reader) (err error) {
 		err = msgp.WrapError(err)
 		return
 	}
+	if zb0001 > z85774f83limitMaps {
+		err = msgp.ErrLimitExceeded
+		return
+	}
 	for zb0001 > 0 {
 		zb0001--
 		field, err = dc.ReadMapKeyPtr()
@@ -280,6 +294,10 @@ func (z *DiskMetrics) DecodeMsg(dc *msgp.Reader) (err error) {
 			zb0002, err = dc.ReadMapHeader()
 			if err != nil {
 				err = msgp.WrapError(err, "APILatencies")
+				return
+			}
+			if zb0002 > z85774f83limitMaps {
+				err = msgp.ErrLimitExceeded
 				return
 			}
 			if z.APILatencies == nil {
@@ -308,6 +326,10 @@ func (z *DiskMetrics) DecodeMsg(dc *msgp.Reader) (err error) {
 			zb0003, err = dc.ReadMapHeader()
 			if err != nil {
 				err = msgp.WrapError(err, "APICalls")
+				return
+			}
+			if zb0003 > z85774f83limitMaps {
+				err = msgp.ErrLimitExceeded
 				return
 			}
 			if z.APICalls == nil {
@@ -423,6 +445,10 @@ func (z *DiskMetrics) UnmarshalMsg(bts []byte) (o []byte, err error) {
 		err = msgp.WrapError(err)
 		return
 	}
+	if zb0001 > z85774f83limitMaps {
+		err = msgp.ErrLimitExceeded
+		return
+	}
 	for zb0001 > 0 {
 		zb0001--
 		field, bts, err = msgp.ReadMapKeyZC(bts)
@@ -436,6 +462,10 @@ func (z *DiskMetrics) UnmarshalMsg(bts []byte) (o []byte, err error) {
 			zb0002, bts, err = msgp.ReadMapHeaderBytes(bts)
 			if err != nil {
 				err = msgp.WrapError(err, "APILatencies")
+				return
+			}
+			if zb0002 > z85774f83limitMaps {
+				err = msgp.ErrLimitExceeded
 				return
 			}
 			if z.APILatencies == nil {
@@ -464,6 +494,10 @@ func (z *DiskMetrics) UnmarshalMsg(bts []byte) (o []byte, err error) {
 			zb0003, bts, err = msgp.ReadMapHeaderBytes(bts)
 			if err != nil {
 				err = msgp.WrapError(err, "APICalls")
+				return
+			}
+			if zb0003 > z85774f83limitMaps {
+				err = msgp.ErrLimitExceeded
 				return
 			}
 			if z.APICalls == nil {
@@ -524,6 +558,10 @@ func (z *FileInfo) DecodeMsg(dc *msgp.Reader) (err error) {
 	zb0001, err = dc.ReadArrayHeader()
 	if err != nil {
 		err = msgp.WrapError(err)
+		return
+	}
+	if zb0001 > z85774f83limitArrays {
+		err = msgp.ErrLimitExceeded
 		return
 	}
 	if zb0001 != 17 {
@@ -591,6 +629,10 @@ func (z *FileInfo) DecodeMsg(dc *msgp.Reader) (err error) {
 		err = msgp.WrapError(err, "Metadata")
 		return
 	}
+	if zb0002 > z85774f83limitMaps {
+		err = msgp.ErrLimitExceeded
+		return
+	}
 	if z.Metadata == nil {
 		z.Metadata = make(map[string]string, zb0002)
 	} else if len(z.Metadata) > 0 {
@@ -620,6 +662,10 @@ func (z *FileInfo) DecodeMsg(dc *msgp.Reader) (err error) {
 		err = msgp.WrapError(err, "Parts")
 		return
 	}
+	if zb0003 > z85774f83limitArrays {
+		err = msgp.ErrLimitExceeded
+		return
+	}
 	if cap(z.Parts) >= int(zb0003) {
 		z.Parts = (z.Parts)[:zb0003]
 	} else {
@@ -637,7 +683,10 @@ func (z *FileInfo) DecodeMsg(dc *msgp.Reader) (err error) {
 		err = msgp.WrapError(err, "Erasure")
 		return
 	}
-	z.Data, err = dc.ReadBytes(z.Data)
+	z.Data, err = dc.ReadBytesLimit(z.Data, z85774f83limitArrays)
+	if err == nil && z.Data == nil {
+		z.Data = []byte{}
+	}
 	if err != nil {
 		err = msgp.WrapError(err, "Data")
 		return
@@ -882,6 +931,10 @@ func (z *FileInfo) UnmarshalMsg(bts []byte) (o []byte, err error) {
 		err = msgp.WrapError(err, "Metadata")
 		return
 	}
+	if zb0002 > z85774f83limitMaps {
+		err = msgp.ErrLimitExceeded
+		return
+	}
 	if z.Metadata == nil {
 		z.Metadata = make(map[string]string, zb0002)
 	} else if len(z.Metadata) > 0 {
@@ -911,6 +964,10 @@ func (z *FileInfo) UnmarshalMsg(bts []byte) (o []byte, err error) {
 		err = msgp.WrapError(err, "Parts")
 		return
 	}
+	if zb0003 > z85774f83limitArrays {
+		err = msgp.ErrLimitExceeded
+		return
+	}
 	if cap(z.Parts) >= int(zb0003) {
 		z.Parts = (z.Parts)[:zb0003]
 	} else {
@@ -928,11 +985,27 @@ func (z *FileInfo) UnmarshalMsg(bts []byte) (o []byte, err error) {
 		err = msgp.WrapError(err, "Erasure")
 		return
 	}
-	z.Data, bts, err = msgp.ReadBytesBytes(bts, z.Data)
+	var zb0004 uint32
+	zb0004, bts, err = msgp.ReadBytesHeader(bts)
 	if err != nil {
 		err = msgp.WrapError(err, "Data")
 		return
 	}
+	if zb0004 > z85774f83limitArrays {
+		err = msgp.ErrLimitExceeded
+		return
+	}
+	if z.Data == nil || uint32(cap(z.Data)) < zb0004 {
+		z.Data = make([]byte, zb0004)
+	} else {
+		z.Data = z.Data[:zb0004]
+	}
+	if uint32(len(bts)) < zb0004 {
+		err = msgp.ErrShortBytes
+		return
+	}
+	copy(z.Data, bts[:zb0004])
+	bts = bts[zb0004:]
 	z.NumVersions, bts, err = msgp.ReadIntBytes(bts)
 	if err != nil {
 		err = msgp.WrapError(err, "NumVersions")
@@ -974,6 +1047,10 @@ func (z *FileInfoVersions) DecodeMsg(dc *msgp.Reader) (err error) {
 		err = msgp.WrapError(err)
 		return
 	}
+	if zb0001 > z85774f83limitMaps {
+		err = msgp.ErrLimitExceeded
+		return
+	}
 	for zb0001 > 0 {
 		zb0001--
 		field, err = dc.ReadMapKeyPtr()
@@ -1011,6 +1088,10 @@ func (z *FileInfoVersions) DecodeMsg(dc *msgp.Reader) (err error) {
 			zb0002, err = dc.ReadArrayHeader()
 			if err != nil {
 				err = msgp.WrapError(err, "Versions")
+				return
+			}
+			if zb0002 > z85774f83limitArrays {
+				err = msgp.ErrLimitExceeded
 				return
 			}
 			if cap(z.Versions) >= int(zb0002) {
@@ -1138,6 +1219,10 @@ func (z *FileInfoVersions) UnmarshalMsg(bts []byte) (o []byte, err error) {
 		err = msgp.WrapError(err)
 		return
 	}
+	if zb0001 > z85774f83limitMaps {
+		err = msgp.ErrLimitExceeded
+		return
+	}
 	for zb0001 > 0 {
 		zb0001--
 		field, bts, err = msgp.ReadMapKeyZC(bts)
@@ -1175,6 +1260,10 @@ func (z *FileInfoVersions) UnmarshalMsg(bts []byte) (o []byte, err error) {
 			zb0002, bts, err = msgp.ReadArrayHeaderBytes(bts)
 			if err != nil {
 				err = msgp.WrapError(err, "Versions")
+				return
+			}
+			if zb0002 > z85774f83limitArrays {
+				err = msgp.ErrLimitExceeded
 				return
 			}
 			if cap(z.Versions) >= int(zb0002) {
@@ -1220,6 +1309,10 @@ func (z *FilesInfo) DecodeMsg(dc *msgp.Reader) (err error) {
 		err = msgp.WrapError(err)
 		return
 	}
+	if zb0001 > z85774f83limitMaps {
+		err = msgp.ErrLimitExceeded
+		return
+	}
 	for zb0001 > 0 {
 		zb0001--
 		field, err = dc.ReadMapKeyPtr()
@@ -1233,6 +1326,10 @@ func (z *FilesInfo) DecodeMsg(dc *msgp.Reader) (err error) {
 			zb0002, err = dc.ReadArrayHeader()
 			if err != nil {
 				err = msgp.WrapError(err, "Files")
+				return
+			}
+			if zb0002 > z85774f83limitArrays {
+				err = msgp.ErrLimitExceeded
 				return
 			}
 			if cap(z.Files) >= int(zb0002) {
@@ -1327,6 +1424,10 @@ func (z *FilesInfo) UnmarshalMsg(bts []byte) (o []byte, err error) {
 		err = msgp.WrapError(err)
 		return
 	}
+	if zb0001 > z85774f83limitMaps {
+		err = msgp.ErrLimitExceeded
+		return
+	}
 	for zb0001 > 0 {
 		zb0001--
 		field, bts, err = msgp.ReadMapKeyZC(bts)
@@ -1340,6 +1441,10 @@ func (z *FilesInfo) UnmarshalMsg(bts []byte) (o []byte, err error) {
 			zb0002, bts, err = msgp.ReadArrayHeaderBytes(bts)
 			if err != nil {
 				err = msgp.WrapError(err, "Files")
+				return
+			}
+			if zb0002 > z85774f83limitArrays {
+				err = msgp.ErrLimitExceeded
 				return
 			}
 			if cap(z.Files) >= int(zb0002) {
@@ -1392,6 +1497,10 @@ func (z *FilesInfoVersions) DecodeMsg(dc *msgp.Reader) (err error) {
 		err = msgp.WrapError(err)
 		return
 	}
+	if zb0001 > z85774f83limitMaps {
+		err = msgp.ErrLimitExceeded
+		return
+	}
 	for zb0001 > 0 {
 		zb0001--
 		field, err = dc.ReadMapKeyPtr()
@@ -1405,6 +1514,10 @@ func (z *FilesInfoVersions) DecodeMsg(dc *msgp.Reader) (err error) {
 			zb0002, err = dc.ReadArrayHeader()
 			if err != nil {
 				err = msgp.WrapError(err, "FilesVersions")
+				return
+			}
+			if zb0002 > z85774f83limitArrays {
+				err = msgp.ErrLimitExceeded
 				return
 			}
 			if cap(z.FilesVersions) >= int(zb0002) {
@@ -1499,6 +1612,10 @@ func (z *FilesInfoVersions) UnmarshalMsg(bts []byte) (o []byte, err error) {
 		err = msgp.WrapError(err)
 		return
 	}
+	if zb0001 > z85774f83limitMaps {
+		err = msgp.ErrLimitExceeded
+		return
+	}
 	for zb0001 > 0 {
 		zb0001--
 		field, bts, err = msgp.ReadMapKeyZC(bts)
@@ -1512,6 +1629,10 @@ func (z *FilesInfoVersions) UnmarshalMsg(bts []byte) (o []byte, err error) {
 			zb0002, bts, err = msgp.ReadArrayHeaderBytes(bts)
 			if err != nil {
 				err = msgp.WrapError(err, "FilesVersions")
+				return
+			}
+			if zb0002 > z85774f83limitArrays {
+				err = msgp.ErrLimitExceeded
 				return
 			}
 			if cap(z.FilesVersions) >= int(zb0002) {
@@ -1560,6 +1681,10 @@ func (z *VolInfo) DecodeMsg(dc *msgp.Reader) (err error) {
 	zb0001, err = dc.ReadArrayHeader()
 	if err != nil {
 		err = msgp.WrapError(err)
+		return
+	}
+	if zb0001 > z85774f83limitArrays {
+		err = msgp.ErrLimitExceeded
 		return
 	}
 	if zb0001 != 2 {
@@ -1649,6 +1774,10 @@ func (z *VolsInfo) DecodeMsg(dc *msgp.Reader) (err error) {
 		err = msgp.WrapError(err)
 		return
 	}
+	if zb0002 > z85774f83limitArrays {
+		err = msgp.ErrLimitExceeded
+		return
+	}
 	if cap((*z)) >= int(zb0002) {
 		(*z) = (*z)[:zb0002]
 	} else {
@@ -1659,6 +1788,10 @@ func (z *VolsInfo) DecodeMsg(dc *msgp.Reader) (err error) {
 		zb0003, err = dc.ReadArrayHeader()
 		if err != nil {
 			err = msgp.WrapError(err, zb0001)
+			return
+		}
+		if zb0003 > z85774f83limitArrays {
+			err = msgp.ErrLimitExceeded
 			return
 		}
 		if zb0003 != 2 {
@@ -1725,6 +1858,10 @@ func (z *VolsInfo) UnmarshalMsg(bts []byte) (o []byte, err error) {
 	zb0002, bts, err = msgp.ReadArrayHeaderBytes(bts)
 	if err != nil {
 		err = msgp.WrapError(err)
+		return
+	}
+	if zb0002 > z85774f83limitArrays {
+		err = msgp.ErrLimitExceeded
 		return
 	}
 	if cap((*z)) >= int(zb0002) {

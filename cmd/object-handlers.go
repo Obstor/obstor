@@ -33,6 +33,8 @@ import (
 	"strings"
 	"time"
 
+	humanize "github.com/dustin/go-humanize"
+
 	"github.com/google/uuid"
 	"github.com/gorilla/mux"
 	obstor "github.com/obstor/obstor-go/v7"
@@ -59,8 +61,9 @@ import (
 )
 
 const (
-	compressionAlgorithmV1 = "golang/snappy/LZ77"
-	compressionAlgorithmV2 = "klauspost/compress/s2"
+	compressionAlgorithmV1   = "golang/snappy/LZ77"
+	compressionAlgorithmV2   = "klauspost/compress/s2"
+	compressionAlgorithmZstd = "klauspost/compress/zstd"
 
 	// When an upload exceeds encryptBufferThreshold ...
 	encryptBufferThreshold = 1 << 20
@@ -209,7 +212,7 @@ func (api objectAPIHandlers) SelectObjectContentHandler(w http.ResponseWriter, r
 		}
 	}
 
-	s3Select, err := s3select.NewS3Select(r.Body)
+	s3Select, err := s3select.NewS3Select(io.LimitReader(r.Body, humanize.MiByte))
 	if err != nil {
 		if serr, ok := err.(s3select.SelectError); ok {
 			encodedErrorResponse := encodeResponse(APIErrorResponse{
@@ -444,6 +447,9 @@ func (api objectAPIHandlers) GetObjectHandler(w http.ResponseWriter, r *http.Req
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL, guessIsBrowserReq(r))
 		return
 	}
+	if rs == nil && opts.PartNumber == 0 && checksumModeEnabled(r) {
+		setChecksumHeaders(w, objInfo)
+	}
 
 	// Set Parts Count Header
 	if opts.PartNumber > 0 && len(objInfo.Parts) > 0 {
@@ -652,6 +658,9 @@ func (api objectAPIHandlers) HeadObjectHandler(w http.ResponseWriter, r *http.Re
 		writeErrorResponseHeadersOnly(w, toAPIError(ctx, err))
 		return
 	}
+	if rs == nil && opts.PartNumber == 0 && checksumModeEnabled(r) {
+		setChecksumHeaders(w, objInfo)
+	}
 
 	// Set Parts Count Header
 	if opts.PartNumber > 0 && len(objInfo.Parts) > 0 {
@@ -710,6 +719,11 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	objectAPI := api.ObjectAPI()
 	if objectAPI == nil {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrServerNotInitialized), r.URL, guessIsBrowserReq(r))
+		return
+	}
+	if r.Header.Get(xhttp.IfNoneMatch) != "" {
+		// Conditional writes need PutObject or CompleteMultipartUpload.
+		writeErrorResponse(ctx, w, toAPIError(ctx, NotImplemented{}), r.URL, guessIsBrowserReq(r))
 		return
 	}
 
@@ -919,20 +933,28 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	objectEncryption = objectEncryption || crypto.IsSourceEncrypted(srcInfo.UserDefined)
 
 	var compressMetadata map[string]string
-	// No need to compress for remote etcd calls
-	// Pass the decompressed stream to such calls.
-	isDstCompressed := objectAPI.IsCompressionSupported() &&
-		isCompressible(r.Header, dstObject) &&
+	var plainReader *hash.Reader
+	srcCompression, srcIsCompressed := srcInfo.UserDefined[ReservedMetadataPrefix+"compression"]
+	srcActualSize := srcInfo.UserDefined[ReservedMetadataPrefix+"actual-size"]
+	srcChecksum := srcInfo.UserDefined[checksumMetaKey]
+	// Send decoded data for remote copies.
+	dstAlgo := compressionFor(r.Header, dstBucket, dstObject)
+	isDstCompressed := objectAPI.IsCompressionSupported() && dstAlgo != "" &&
 		!isRemoteCopyRequired(ctx, srcBucket, dstBucket, objectAPI) && !cpSrcDstSame && !objectEncryption
 	if isDstCompressed {
 		compressMetadata = make(map[string]string, 2)
-		// Preserving the compression metadata.
-		compressMetadata[ReservedMetadataPrefix+"compression"] = compressionAlgorithmV2
+		// Record the compression algorithm for the destination.
+		compressMetadata[ReservedMetadataPrefix+"compression"] = dstAlgo
 		compressMetadata[ReservedMetadataPrefix+"actual-size"] = strconv.FormatInt(actualSize, 10)
 
-		s2c := newS2CompressReader(reader, actualSize)
+		plainReader, err = hash.NewReader(reader, actualSize, "", "", actualSize)
+		if err != nil {
+			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL, guessIsBrowserReq(r))
+			return
+		}
+		s2c := newCompressReader(dstAlgo, dstBucket, plainReader, actualSize)
 		defer s2c.Close()
-		reader = etag.Wrap(s2c, reader)
+		reader = etag.Wrap(s2c, plainReader)
 		length = -1
 	} else {
 		delete(srcInfo.UserDefined, ReservedMetadataPrefix+"compression")
@@ -946,7 +968,7 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	pReader := NewPutObjReader(srcInfo.Reader)
+	pReader := NewPutObjReader(srcInfo.Reader).withPlain(plainReader)
 
 	// Handle encryption
 	var encMetadata = make(map[string]string)
@@ -1127,9 +1149,26 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	// Ensure that metadata does not contain sensitive information
 	crypto.RemoveSensitiveEntries(srcInfo.UserDefined)
 
+	// Preserve the source checksum on copy.
+	if srcChecksum != "" {
+		srcInfo.UserDefined[checksumMetaKey] = srcChecksum
+	}
+
 	// If we see legacy source, metadataOnly we have to overwrite the content.
 	if srcInfo.Legacy {
 		srcInfo.metadataOnly = false
+	}
+	// Reuse compression metadata only with stored bytes.
+	keepsStoredBytes := (dstOpts.VersionID != "" && srcOpts.VersionID == dstOpts.VersionID) ||
+		(!dstOpts.Versioned && srcOpts.VersionID == "") ||
+		(dstOpts.Versioned && srcOpts.VersionID != dstOpts.VersionID)
+	if srcInfo.metadataOnly && srcIsCompressed && !keepsStoredBytes {
+		srcInfo.metadataOnly = false
+	}
+	if srcInfo.metadataOnly && srcIsCompressed {
+		// Retain the encoding of reused bytes.
+		srcInfo.UserDefined[ReservedMetadataPrefix+"compression"] = srcCompression
+		srcInfo.UserDefined[ReservedMetadataPrefix+"actual-size"] = srcActualSize
 	}
 
 	// Check if x-amz-metadata-directive or x-amz-tagging-directive was not set to REPLACE and source,
@@ -1188,9 +1227,12 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 			copyObjectFn = api.CacheAPI().CopyObject
 		}
 
-		// Copy source object to destination, if source and destination
-		// object is same then only metadata is updated.
+		// Copy the object or update metadata in place.
+		copyStarted := time.Now()
 		objInfo, err = copyObjectFn(ctx, srcBucket, srcObject, dstBucket, dstObject, srcInfo, srcOpts, dstOpts)
+		if err == nil {
+			err = dedupCommitted(ctx, objectAPI, objInfo, copyStarted)
+		}
 		if err != nil {
 			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL, guessIsBrowserReq(r))
 			return
@@ -1291,7 +1333,7 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 	/// if Content-Length is unknown/missing, deny the request
 	size := r.ContentLength
 	rAuthType := getRequestAuthType(r)
-	if rAuthType == authTypeStreamingSigned {
+	if rAuthType == authTypeStreamingSigned || isUnsignedTrailerRequest(r) {
 		if sizeStr, ok := r.Header[xhttp.AmzDecodedContentLength]; ok {
 			if sizeStr[0] == "" {
 				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrMissingContentLength), r.URL, guessIsBrowserReq(r))
@@ -1374,6 +1416,12 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 		}
 	}
 
+	if reader, err = checksumBody(r, reader, size, metadata); err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL, guessIsBrowserReq(r))
+		return
+	}
+	trailerSum := trailingChecksum(reader)
+
 	if err := enforceBucketQuota(ctx, bucket, size); err != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL, guessIsBrowserReq(r))
 		return
@@ -1387,9 +1435,29 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 	}
 
 	actualSize := size
-	if objectAPI.IsCompressionSupported() && isCompressible(r.Header, object) && size > 0 {
-		// Storing the compression metadata.
-		metadata[ReservedMetadataPrefix+"compression"] = compressionAlgorithmV2
+	noOverwrite, err := noOverwriteRequested(r)
+	if err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL, guessIsBrowserReq(r))
+		return
+	}
+	if noOverwrite {
+		// Check existence before reading and again under lock.
+		if _, err = objectAPI.GetObjectInfo(ctx, bucket, object, ObjectOptions{}); err == nil {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrPreconditionFailed), r.URL, guessIsBrowserReq(r))
+			return
+		}
+	}
+
+	var plainReader *hash.Reader
+	algo := ""
+	if objectAPI.IsCompressionSupported() && size > 0 {
+		if algo = compressionFor(r.Header, bucket, object); algo != "" {
+			algo, reader = sampleCompression(algo, reader)
+		}
+	}
+	if algo != "" {
+		// Record the compression algorithm in object metadata.
+		metadata[ReservedMetadataPrefix+"compression"] = algo
 		metadata[ReservedMetadataPrefix+"actual-size"] = strconv.FormatInt(size, 10)
 
 		actualReader, err := hash.NewReader(reader, size, md5hex, sha256hex, actualSize)
@@ -1399,12 +1467,13 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 		}
 
 		// Set compression metrics.
-		s2c := newS2CompressReader(actualReader, actualSize)
+		s2c := newCompressReader(algo, bucket, actualReader, actualSize)
 		defer s2c.Close()
 		reader = etag.Wrap(s2c, actualReader)
 		size = -1   // Since compressed size is un-predictable.
 		md5hex = "" // Do not try to verify the content.
 		sha256hex = ""
+		plainReader = actualReader
 	}
 
 	hashReader, err := hash.NewReader(reader, size, md5hex, sha256hex, actualSize)
@@ -1414,11 +1483,12 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 	}
 
 	rawReader := hashReader
-	pReader := NewPutObjReader(rawReader)
+	pReader := NewPutObjReader(rawReader).withPlain(plainReader)
 
 	// Get backend encryption options
 	var opts ObjectOptions
 	opts, err = putOpts(ctx, r, bucket, object, metadata)
+	opts.TrailingChecksum = trailerSum
 	if err != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL, guessIsBrowserReq(r))
 		return
@@ -1426,6 +1496,11 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 
 	if api.CacheAPI() != nil {
 		putObject = api.CacheAPI().PutObject
+	}
+
+	if opts.NoOverwrite = noOverwrite; noOverwrite {
+		// Bypass cache so the backend checks preconditions first.
+		putObject = objectAPI.PutObject
 	}
 
 	retPerms := isPutActionAllowed(ctx, getRequestAuthType(r), bucket, object, r, iampolicy.PutObjectRetentionAction)
@@ -1485,8 +1560,12 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 	// Ensure that metadata does not contain sensitive information
 	crypto.RemoveSensitiveEntries(metadata)
 
-	// Create the object..
+	// Store the object.
+	started := time.Now()
 	objInfo, err := putObject(ctx, bucket, object, pReader, opts)
+	if err == nil {
+		err = dedupCommitted(ctx, objectAPI, objInfo, started)
+	}
 	if err != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL, guessIsBrowserReq(r))
 		return
@@ -1506,12 +1585,9 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 				objInfo.ETag = objInfo.ETag[len(objInfo.ETag)-32:]
 			}
 		}
-	case objInfo.IsCompressed():
-		if !strings.HasSuffix(objInfo.ETag, "-1") {
-			objInfo.ETag = objInfo.ETag + "-1"
-		}
 	}
 	setPutObjHeaders(w, objInfo, false)
+	setChecksumHeaders(w, objInfo)
 
 	writeSuccessResponseHeadersOnly(w)
 
@@ -1538,6 +1614,11 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 	objectAPI := api.ObjectAPI()
 	if objectAPI == nil {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrServerNotInitialized), r.URL, guessIsBrowserReq(r))
+		return
+	}
+	if r.Header.Get(xhttp.IfNoneMatch) != "" {
+		// Conditional writes need PutObject or CompleteMultipartUpload.
+		writeErrorResponse(ctx, w, toAPIError(ctx, NotImplemented{}), r.URL, guessIsBrowserReq(r))
 		return
 	}
 
@@ -1592,7 +1673,7 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 	/// if Content-Length is unknown/missing, deny the request
 	size := r.ContentLength
 	rAuthType := getRequestAuthType(r)
-	if rAuthType == authTypeStreamingSigned {
+	if rAuthType == authTypeStreamingSigned || isUnsignedTrailerRequest(r) {
 		if sizeStr, ok := r.Header[xhttp.AmzDecodedContentLength]; ok {
 			if sizeStr[0] == "" {
 				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrMissingContentLength), r.URL, guessIsBrowserReq(r))
@@ -1656,6 +1737,11 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		}
 	}
 
+	if reader, err = checksumBody(r, reader, size, nil); err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL, guessIsBrowserReq(r))
+		return
+	}
+
 	hreader, err := hash.NewReader(reader, size, md5hex, sha256hex, size)
 	if err != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL, guessIsBrowserReq(r))
@@ -1686,16 +1772,39 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		getObjectInfo = api.CacheAPI().GetObjectInfo
 	}
 
+	// Cap archive entries to bound extraction work.
+	const maxTarEntries = 1000000
+	var tarEntries, tarBytes int64
 	putObjectTar := func(reader io.Reader, info os.FileInfo, object string) {
 		size := info.Size()
+		tarEntries++
+		if tarEntries > maxTarEntries || size < 0 || isMaxObjectSize(size) {
+			return
+		}
+		// Authorize and charge quota for each extracted key.
+		if isPutActionAllowed(ctx, rAuthType, bucket, object, r, iampolicy.PutObjectAction) != ErrNone {
+			return
+		}
+		// Include extracted bytes because usage scans are asynchronous.
+		if enforceBucketQuota(ctx, bucket, tarBytes+size) != nil {
+			return
+		}
+		tarBytes += size
 		metadata := map[string]string{
 			xhttp.AmzStorageClass: sc,
 		}
 
 		actualSize := size
-		if objectAPI.IsCompressionSupported() && isCompressible(r.Header, object) && size > 0 {
-			// Storing the compression metadata.
-			metadata[ReservedMetadataPrefix+"compression"] = compressionAlgorithmV2
+		algo := ""
+		var plainReader *hash.Reader
+		if objectAPI.IsCompressionSupported() && size > 0 {
+			if algo = compressionFor(r.Header, bucket, object); algo != "" {
+				algo, reader = sampleCompression(algo, reader)
+			}
+		}
+		if algo != "" {
+			// Record the compression algorithm in object metadata.
+			metadata[ReservedMetadataPrefix+"compression"] = algo
 			metadata[ReservedMetadataPrefix+"actual-size"] = strconv.FormatInt(size, 10)
 
 			actualReader, err := hash.NewReader(reader, size, "", "", actualSize)
@@ -1705,10 +1814,11 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 			}
 
 			// Set compression metrics.
-			s2c := newS2CompressReader(actualReader, actualSize)
+			s2c := newCompressReader(algo, bucket, actualReader, actualSize)
 			defer s2c.Close()
 			reader = etag.Wrap(s2c, actualReader)
 			size = -1 // Since compressed size is un-predictable.
+			plainReader = actualReader
 		}
 
 		hashReader, err := hash.NewReader(reader, size, "", "", actualSize)
@@ -1718,7 +1828,7 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		}
 
 		rawReader := hashReader
-		pReader := NewPutObjReader(rawReader)
+		pReader := NewPutObjReader(rawReader).withPlain(plainReader)
 
 		// Get encryption options
 		opts, err := putOpts(ctx, r, bucket, object, metadata)
@@ -1782,7 +1892,12 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		crypto.RemoveSensitiveEntries(metadata)
 
 		// Store the extracted object.
-		if _, err := putObject(ctx, bucket, object, pReader, opts); err != nil {
+		entryStarted := time.Now()
+		objInfo, err := putObject(ctx, bucket, object, pReader, opts)
+		if err == nil {
+			err = dedupCommitted(ctx, objectAPI, objInfo, entryStarted)
+		}
+		if err != nil {
 			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL, guessIsBrowserReq(r))
 			return
 		}
@@ -1911,9 +2026,10 @@ func (api objectAPIHandlers) NewMultipartUploadHandler(w http.ResponseWriter, r 
 	// Ensure that metadata does not contain sensitive information
 	crypto.RemoveSensitiveEntries(metadata)
 
-	if objectAPI.IsCompressionSupported() && isCompressible(r.Header, object) {
-		// Storing the compression metadata.
-		metadata[ReservedMetadataPrefix+"compression"] = compressionAlgorithmV2
+	// Pick multipart compression before receiving any parts.
+	if algo := compressionFor(r.Header, bucket, object); objectAPI.IsCompressionSupported() && algo != "" {
+		// Record the compression algorithm in upload metadata.
+		metadata[ReservedMetadataPrefix+"compression"] = algo
 	}
 
 	opts, err := putOpts(ctx, r, bucket, object, metadata)
@@ -2096,7 +2212,8 @@ func (api objectAPIHandlers) CopyObjectPartHandler(w http.ResponseWriter, r *htt
 	srcInfo := gr.ObjInfo
 
 	actualPartSize := srcInfo.Size
-	if _, ok := crypto.IsEncrypted(srcInfo.UserDefined); ok {
+	// Validate copy ranges against full logical size.
+	if _, ok := crypto.IsEncrypted(srcInfo.UserDefined); ok || srcInfo.IsCompressed() {
 		actualPartSize, err = srcInfo.GetActualSize()
 		if err != nil {
 			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL, guessIsBrowserReq(r))
@@ -2168,13 +2285,19 @@ func (api objectAPIHandlers) CopyObjectPartHandler(w http.ResponseWriter, r *htt
 		return
 	}
 
-	// Read compression metadata preserved in the init multipart for the decision.
-	_, isCompressed := mi.UserDefined[ReservedMetadataPrefix+"compression"]
-	// Compress only if the compression is enabled during initial multipart.
+	// Use the upload's saved compression algorithm.
+	algo, isCompressed := mi.UserDefined[ReservedMetadataPrefix+"compression"]
+	// Hash original part bytes when compression is enabled.
+	var plainReader *hash.Reader
 	if isCompressed {
-		s2c := newS2CompressReader(reader, actualPartSize)
+		plainReader, err = hash.NewReader(reader, actualPartSize, "", "", actualPartSize)
+		if err != nil {
+			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL, guessIsBrowserReq(r))
+			return
+		}
+		s2c := newCompressReader(algo, dstBucket, plainReader, actualPartSize)
 		defer s2c.Close()
-		reader = etag.Wrap(s2c, reader)
+		reader = etag.Wrap(s2c, plainReader)
 		length = -1
 	}
 
@@ -2191,7 +2314,7 @@ func (api objectAPIHandlers) CopyObjectPartHandler(w http.ResponseWriter, r *htt
 	}
 
 	rawReader := srcInfo.Reader
-	pReader := NewPutObjReader(rawReader)
+	pReader := NewPutObjReader(rawReader).withPlain(plainReader)
 
 	_, isEncrypted := crypto.IsEncrypted(mi.UserDefined)
 	var objectEncryptionKey crypto.ObjectKey
@@ -2321,8 +2444,8 @@ func (api objectAPIHandlers) PutObjectPartHandler(w http.ResponseWriter, r *http
 	size := r.ContentLength
 
 	rAuthType := getRequestAuthType(r)
-	// For auth type streaming signature, we need to gather a different content length.
-	if rAuthType == authTypeStreamingSigned {
+	// Use decoded content length for aws-chunked requests.
+	if rAuthType == authTypeStreamingSigned || isUnsignedTrailerRequest(r) {
 		if sizeStr, ok := r.Header[xhttp.AmzDecodedContentLength]; ok {
 			if sizeStr[0] == "" {
 				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrMissingContentLength), r.URL, guessIsBrowserReq(r))
@@ -2396,6 +2519,11 @@ func (api objectAPIHandlers) PutObjectPartHandler(w http.ResponseWriter, r *http
 		}
 	}
 
+	if reader, err = checksumBody(r, reader, size, nil); err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL, guessIsBrowserReq(r))
+		return
+	}
+
 	if err := enforceBucketQuota(ctx, bucket, size); err != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL, guessIsBrowserReq(r))
 		return
@@ -2419,18 +2547,20 @@ func (api objectAPIHandlers) PutObjectPartHandler(w http.ResponseWriter, r *http
 		return
 	}
 
-	// Read compression metadata preserved in the init multipart for the decision.
-	_, isCompressed := mi.UserDefined[ReservedMetadataPrefix+"compression"]
+	// Use the upload's saved compression algorithm.
+	algo, isCompressed := mi.UserDefined[ReservedMetadataPrefix+"compression"]
 
+	var plainReader *hash.Reader
 	if objectAPI.IsCompressionSupported() && isCompressed {
 		actualReader, err := hash.NewReader(reader, size, md5hex, sha256hex, actualSize)
 		if err != nil {
 			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL, guessIsBrowserReq(r))
 			return
 		}
+		plainReader = actualReader
 
 		// Set compression metrics.
-		s2c := newS2CompressReader(actualReader, actualSize)
+		s2c := newCompressReader(algo, bucket, actualReader, actualSize)
 		defer s2c.Close()
 		reader = etag.Wrap(s2c, actualReader)
 		size = -1   // Since compressed size is un-predictable.
@@ -2444,7 +2574,7 @@ func (api objectAPIHandlers) PutObjectPartHandler(w http.ResponseWriter, r *http
 		return
 	}
 	rawReader := hashReader
-	pReader := NewPutObjReader(rawReader)
+	pReader := NewPutObjReader(rawReader).withPlain(plainReader)
 
 	_, isEncrypted := crypto.IsEncrypted(mi.UserDefined)
 	var objectEncryptionKey crypto.ObjectKey
@@ -2758,12 +2888,18 @@ func (api objectAPIHandlers) CompleteMultipartUploadHandler(w http.ResponseWrite
 		return
 	}
 
+	// This body limit fits a complete request with 10,000 parts.
+	const maxCompleteBodySize = 4 * humanize.MiByte
+	if r.ContentLength > maxCompleteBodySize {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrEntityTooLarge), r.URL, guessIsBrowserReq(r))
+		return
+	}
 	complMultipartUpload := &CompleteMultipartUpload{}
-	if err = xmlDecoder(r.Body, complMultipartUpload, r.ContentLength); err != nil {
+	if err = xmlDecoder(r.Body, complMultipartUpload, maxCompleteBodySize); err != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL, guessIsBrowserReq(r))
 		return
 	}
-	if len(complMultipartUpload.Parts) == 0 {
+	if len(complMultipartUpload.Parts) == 0 || len(complMultipartUpload.Parts) > globalMaxPartID {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrMalformedXML), r.URL, guessIsBrowserReq(r))
 		return
 	}
@@ -2861,11 +2997,28 @@ func (api objectAPIHandlers) CompleteMultipartUploadHandler(w http.ResponseWrite
 		w.(http.Flusher).Flush()
 	}
 
+	noOverwrite, err := noOverwriteRequested(r)
+	if err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL, guessIsBrowserReq(r))
+		return
+	}
+	if noOverwrite {
+		// Return 412 before keep-alive writes 200.
+		if _, err = objectAPI.GetObjectInfo(ctx, bucket, object, ObjectOptions{}); err == nil {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrPreconditionFailed), r.URL, guessIsBrowserReq(r))
+			return
+		}
+	}
+
 	setEventStreamHeaders(w)
 
 	w = &whiteSpaceWriter{ResponseWriter: w, Flusher: w.(http.Flusher)}
 	completeDoneCh := sendWhiteSpace(w)
-	objInfo, err := completeMultiPartUpload(ctx, bucket, object, uploadID, completeParts, ObjectOptions{})
+	objInfo, err := completeMultiPartUpload(ctx, bucket, object, uploadID, completeParts, ObjectOptions{NoOverwrite: noOverwrite})
+	if err == nil {
+		// Recheck chunks from potentially old multipart parts.
+		err = dedupCommitted(ctx, objectAPI, objInfo, time.Time{})
+	}
 	// Stop writing white spaces to the client. Note that close(doneCh) style is not used as it
 	// can cause white space to be written after we send XML response in a race condition.
 	headerWritten := <-completeDoneCh
@@ -2932,7 +3085,12 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 		return
 	}
 
-	if s3Error := checkRequestAuthType(ctx, r, policy.DeleteObjectAction, bucket, object); s3Error != ErrNone {
+	// Permanent version deletion requires its own permission.
+	delAction := policy.Action(policy.DeleteObjectAction)
+	if r.URL.Query().Get(xhttp.VersionID) != "" {
+		delAction = policy.DeleteObjectVersionAction
+	}
+	if s3Error := checkRequestAuthType(ctx, r, delAction, bucket, object); s3Error != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL, guessIsBrowserReq(r))
 		return
 	}
@@ -2960,9 +3118,13 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 		goi                                ObjectInfo
 		gerr                               error
 	)
-	if rcfg, _ := globalBucketObjectLockSys.Get(bucket); rcfg.LockEnabled {
-		hasLockEnabled = true
+	// Fail closed when bucket lock settings cannot be read.
+	rcfg, lockErr := globalBucketObjectLockSys.Get(bucket)
+	if lockErr != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, lockErr), r.URL, guessIsBrowserReq(r))
+		return
 	}
+	hasLockEnabled = rcfg.LockEnabled
 	if _, err := globalBucketMetadataSys.GetLifecycleConfig(bucket); err == nil {
 		hasLifecycleConfig = true
 	}
@@ -2975,7 +3137,7 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 	vID := opts.VersionID
 
 	apiErr := ErrNone
-	if rcfg, _ := globalBucketObjectLockSys.Get(bucket); rcfg.LockEnabled {
+	if hasLockEnabled {
 		if vID != "" {
 			apiErr = enforceRetentionBypassForDelete(ctx, r, bucket, ObjectToDelete{
 				ObjectName: object,
@@ -3085,7 +3247,12 @@ func (api objectAPIHandlers) PutObjectLegalHoldHandler(w http.ResponseWriter, r 
 		return
 	}
 
-	legalHold, err := objectlock.ParseObjectLegalHold(r.Body)
+	if err := verifyBodyChecksum(r); err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL, guessIsBrowserReq(r))
+		return
+	}
+
+	legalHold, err := objectlock.ParseObjectLegalHold(io.LimitReader(r.Body, 64<<10))
 	if err != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL, guessIsBrowserReq(r))
 		return
@@ -3255,7 +3422,12 @@ func (api objectAPIHandlers) PutObjectRetentionHandler(w http.ResponseWriter, r 
 		return
 	}
 
-	objRetention, err := objectlock.ParseObjectRetention(r.Body)
+	if err := verifyBodyChecksum(r); err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL, guessIsBrowserReq(r))
+		return
+	}
+
+	objRetention, err := objectlock.ParseObjectRetention(io.LimitReader(r.Body, 64<<10))
 	if err != nil {
 		apiErr := errorCodes.ToAPIErr(ErrMalformedXML)
 		apiErr.Description = err.Error()

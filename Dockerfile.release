@@ -11,12 +11,7 @@ LABEL name="Obstor" \
       summary="Obstor is a High Performance Object Storage, API compatible with Amazon S3 cloud storage service." \
       description="Obstor object storage is fundamentally different. Designed for performance and the S3 API, it is 100% open-source. Obstor is ideal for large, private cloud environments with stringent security requirements and delivers mission-critical availability across a diverse range of workloads."
 
-ENV OBSTOR_ACCESS_KEY_FILE=access_key \
-    OBSTOR_SECRET_KEY_FILE=secret_key \
-    OBSTOR_ROOT_USER_FILE=access_key \
-    OBSTOR_ROOT_PASSWORD_FILE=secret_key \
-    OBSTOR_KMS_SECRET_KEY_FILE=kms_master_key \
-    OBSTOR_UPDATE_MINISIGN_PUBKEY="RWTx5Zr1tiHQLwG9keckT0c45M3AGeHD6IvimQHpyRywVWGbP1aVSGav"
+ENV OBSTOR_UPDATE_MINISIGN_PUBKEY="RWTx5Zr1tiHQLwG9keckT0c45M3AGeHD6IvimQHpyRywVWGbP1aVSGav"
 
 COPY dockerscripts/verify-obstor.sh /usr/bin/verify-obstor.sh
 COPY dockerscripts/docker-entrypoint.sh /usr/bin/docker-entrypoint.sh
@@ -24,6 +19,7 @@ COPY CREDITS /licenses/CREDITS
 COPY LICENSE /licenses/LICENSE
 
 RUN apk add --no-cache curl ca-certificates su-exec minisign && \
+    addgroup -S -g 1000 obstor && adduser -S -u 1000 -G obstor -h /home/obstor obstor && \
     curl -s -q https://dl.pgg.net/packages/obstor/release/linux-${TARGETARCH}/archive/obstor.${RELEASE} -o /usr/bin/obstor && \
     curl -s -q https://dl.pgg.net/packages/obstor/release/linux-${TARGETARCH}/archive/obstor.${RELEASE}.sha256sum -o /usr/bin/obstor.sha256sum && \
     curl -s -q https://dl.pgg.net/packages/obstor/release/linux-${TARGETARCH}/archive/obstor.${RELEASE}.minisig -o /usr/bin/obstor.minisig && \
@@ -33,6 +29,9 @@ RUN apk add --no-cache curl ca-certificates su-exec minisign && \
     /usr/bin/verify-obstor.sh
 
 EXPOSE 9000
+
+RUN mkdir -p /data && chown obstor:obstor /data
+USER obstor
 
 ENTRYPOINT ["/usr/bin/docker-entrypoint.sh"]
 

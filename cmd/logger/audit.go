@@ -149,6 +149,24 @@ func GetAuditEntry(ctx context.Context) *audit.Entry {
 	return nil
 }
 
+// Unwrap exposes writer to http.ResponseController.
+func (lrw *ResponseWriter) Unwrap() http.ResponseWriter { return lrw.ResponseWriter }
+
+// Finds the recorder through Unwrap.
+func RecordingWriter(w http.ResponseWriter) (*ResponseWriter, bool) {
+	for w != nil {
+		if rw, ok := w.(*ResponseWriter); ok {
+			return rw, true
+		}
+		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			break
+		}
+		w = u.Unwrap()
+	}
+	return nil, false
+}
+
 var ActivityHook func(ctx context.Context, reqInfo *ReqInfo, statusCode int)
 
 // AuditLog logs requests for activity audit
@@ -156,7 +174,7 @@ func AuditLog(ctx context.Context, w http.ResponseWriter, r *http.Request, reqCl
 	if ActivityHook != nil && w != nil && r != nil {
 		if reqInfo := GetReqInfo(ctx); reqInfo != nil {
 			status := 0
-			if rw, ok := w.(*ResponseWriter); ok {
+			if rw, ok := RecordingWriter(w); ok {
 				status = rw.StatusCode
 			}
 			ActivityHook(ctx, reqInfo, status)
@@ -192,7 +210,7 @@ func AuditLog(ctx context.Context, w http.ResponseWriter, r *http.Request, reqCl
 			timeToFirstByte time.Duration
 		)
 
-		st, ok := w.(*ResponseWriter)
+		st, ok := RecordingWriter(w)
 		if ok {
 			statusCode = st.StatusCode
 			timeToResponse = time.Now().UTC().Sub(st.StartTime)

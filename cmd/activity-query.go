@@ -2,6 +2,9 @@ package cmd
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"net/http"
 	"strings"
 	"sync"
@@ -93,6 +96,7 @@ func activityScope(ctx context.Context, r *http.Request, objAPI ObjectLayer, cla
 		return activityFilter{}, nil, &json2.Error{Message: "You can only filter by your own access key."}
 	}
 
+	v.unmaskCursor(args.Before)
 	f := activityFilter{
 		Kinds:  []activityKind{activityKindObject, activityKindBucket},
 		Group:  args.API,
@@ -164,7 +168,46 @@ func (v *activityViewer) mask(e activityEvent) activityEvent {
 	if !v.users && !v.self[e.AccessKey] {
 		e.AccessKey = ""
 	}
+	if !v.settings {
+		e.Node = activityNodeToken(e.Node)
+	}
 	return e
+}
+
+// Mask node names for viewers without settings
+func (v *activityViewer) maskCursor(c *ActivityCursor) *ActivityCursor {
+	if c == nil || v.settings {
+		return c
+	}
+	masked := *c
+	masked.Node = activityNodeToken(c.Node)
+	return &masked
+}
+
+// Restore known names in masked cursors
+func (v *activityViewer) unmaskCursor(c *ActivityCursor) {
+	if c == nil || v.settings {
+		return
+	}
+	nodes := []string{globalLocalNodeName}
+	for _, pool := range globalEndpoints {
+		for _, ep := range pool.Endpoints {
+			nodes = append(nodes, ep.Host)
+		}
+	}
+	for _, n := range nodes {
+		if activityNodeToken(n) == c.Node {
+			c.Node = n
+			return
+		}
+	}
+}
+
+// Use a keyed hash for stable node tokens
+func activityNodeToken(node string) string {
+	mac := hmac.New(sha256.New, []byte(globalActiveCred.SecretKey))
+	mac.Write([]byte("activity-node:" + node))
+	return "node-" + hex.EncodeToString(mac.Sum(nil)[:6])
 }
 
 // Merged node events before prefix checks and key masking

@@ -20,7 +20,6 @@ package cmd
 import (
 	"context"
 	"net/http"
-	"strconv"
 
 	xhttp "github.com/obstor/obstor/cmd/http"
 )
@@ -44,14 +43,7 @@ func ClusterCheckHandler(w http.ResponseWriter, r *http.Request) {
 
 	opts := HealthOptions{Maintenance: r.URL.Query().Get("maintenance") == "true"}
 	result := objLayer.Health(ctx, opts)
-	if result.WriteQuorum > 0 {
-		w.Header().Set(xhttp.ObstorWriteQuorum, strconv.Itoa(result.WriteQuorum))
-	}
 	if !result.Healthy {
-		// return how many drives are being healed if any
-		if result.HealingDrives > 0 {
-			w.Header().Set(xhttp.ObstorHealingDrives, strconv.Itoa(result.HealingDrives))
-		}
 		// As a maintenance call we are purposefully asked to be taken
 		// down, this is for orchestrators to know if we can safely
 		// take this server down, return appropriate error.

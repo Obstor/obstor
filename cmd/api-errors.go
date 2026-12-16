@@ -360,6 +360,8 @@ const (
 	ErrAccountNotEligible
 	ErrAdminServiceAccountNotFound
 	ErrPostPolicyConditionInvalidFormat
+	ErrChecksumMismatch
+	ErrInvalidChecksum
 )
 
 type errorCodeMap map[APIErrorCode]APIError
@@ -777,7 +779,7 @@ var errorCodes = errorCodeMap{
 	ErrUnsignedHeaders: {
 		Code:           "AccessDenied",
 		Description:    "There were headers present in the request which were not signed",
-		HTTPStatusCode: http.StatusBadRequest,
+		HTTPStatusCode: http.StatusForbidden,
 	},
 	ErrInvalidQueryParams: {
 		Code:           "AuthorizationQueryParametersError",
@@ -1232,6 +1234,16 @@ var errorCodes = errorCodeMap{
 	ErrInvalidRequest: {
 		Code:           "InvalidRequest",
 		Description:    "Invalid Request",
+		HTTPStatusCode: http.StatusBadRequest,
+	},
+	ErrChecksumMismatch: {
+		Code:           "BadDigest",
+		Description:    "The checksum you specified did not match the calculated checksum.",
+		HTTPStatusCode: http.StatusBadRequest,
+	},
+	ErrInvalidChecksum: {
+		Code:           "InvalidRequest",
+		Description:    "The checksum headers of the request are invalid.",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
 	ErrHealNotImplemented: {
@@ -1761,6 +1773,8 @@ func toAPIErrorCode(ctx context.Context, err error) (apiErr APIErrorCode) {
 		apiErr = ErrAdminNoSuchPolicy
 	case errSignatureMismatch:
 		apiErr = ErrSignatureDoesNotMatch
+	case errMalformedEncoding, errLineTooLong:
+		apiErr = ErrIncompleteBody
 	case errInvalidRange:
 		apiErr = ErrInvalidRange
 	case errDataTooLarge:
@@ -1836,6 +1850,10 @@ func toAPIErrorCode(ctx context.Context, err error) (apiErr APIErrorCode) {
 		apiErr = ErrStorageFull
 	case hash.BadDigest:
 		apiErr = ErrBadDigest
+	case ChecksumMismatch:
+		apiErr = ErrChecksumMismatch
+	case InvalidChecksum:
+		apiErr = ErrInvalidChecksum
 	case AllAccessDisabled:
 		apiErr = ErrAllAccessDisabled
 	case IncompleteBody:
@@ -1844,6 +1862,8 @@ func toAPIErrorCode(ctx context.Context, err error) (apiErr APIErrorCode) {
 		apiErr = ErrObjectExistsAsDirectory
 	case PrefixAccessDenied:
 		apiErr = ErrAccessDenied
+	case PreConditionFailed:
+		apiErr = ErrPreconditionFailed
 	case ParentIsObject:
 		apiErr = ErrParentIsObject
 	case BucketNameInvalid:
@@ -2006,6 +2026,11 @@ func toAPIError(ctx context.Context, err error) APIError {
 	if ok {
 		code := toAPIErrorCode(ctx, e)
 		apiErr = errorCodes.ToAPIErrWithErr(code, e)
+	}
+
+	switch err.(type) {
+	case ChecksumMismatch, InvalidChecksum:
+		apiErr.Description = err.Error()
 	}
 
 	if apiErr.Code == "NotImplemented" {

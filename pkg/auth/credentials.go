@@ -63,7 +63,20 @@ var (
 
 // IsAccessKeyValid - validate access key for right length.
 func IsAccessKeyValid(accessKey string) bool {
-	return len(accessKey) >= accessKeyMinLen
+	return len(accessKey) >= accessKeyMinLen && IsNameSafe(accessKey)
+}
+
+// IsNameSafe checks whether a name can be stored as one path element.
+func IsNameSafe(name string) bool {
+	if name == "" || name == "." || name == ".." {
+		return false
+	}
+	for _, c := range name {
+		if c == '/' || c == '\\' || c < 0x20 || c == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 // IsSecretKeyValid - validate secret key for right length.
@@ -71,19 +84,8 @@ func IsSecretKeyValid(secretKey string) bool {
 	return len(secretKey) >= secretKeyMinLen
 }
 
-// Default access and secret keys.
-const (
-	DefaultAccessKey = "obstoradmin"
-	DefaultSecretKey = "obstoradmin"
-)
-
-// Default access credentials
-var (
-	DefaultCredentials = Credentials{
-		AccessKey: DefaultAccessKey,
-		SecretKey: DefaultSecretKey,
-	}
-)
+// DefaultAccessKey names the generated root user. Its secret is random.
+const DefaultAccessKey = "obstoradmin"
 
 const (
 	// AccountOn indicates that credentials are enabled

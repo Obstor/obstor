@@ -96,14 +96,9 @@ func (sys *BucketQuotaSys) check(ctx context.Context, bucket string, size int64)
 			return err
 		}
 
-		bui, ok := dui.BucketsUsage[bucket]
-		if !ok {
-			// Bucket not found, cannot enforce quota
-			// call will fail anyways later.
-			return nil
-		}
+		bui := dui.BucketsUsage[bucket]
 
-		if (bui.Size + uint64(size)) >= q.Quota {
+		if (bui.Size + uint64(globalDedupPending.pendingBytes(bucket)) + uint64(size)) >= q.Quota {
 			return BucketQuotaExceeded{Bucket: bucket}
 		}
 	}

@@ -34,7 +34,7 @@ Install `aws-sdk-python` from AWS SDK for Python official docs [here](https://aw
 ## 3. Example
 As an example, let us take a gzip compressed CSV file. Without S3 Select, we would need to download, decompress and process the entire CSV to get the data you needed. With Select API, can use a simple SQL expression to return only the data from the CSV you’re interested in, instead of retrieving the entire object. Following Python example shows how to retrieve the first column `Location` from an object containing data in CSV format.
 
-Please replace ``endpoint_url``,``aws_access_key_id``, ``aws_secret_access_key``, ``Bucket`` and ``Key`` with your local setup in this ``select.py`` file.
+Please replace ``endpoint_url``, ``Bucket`` and ``Key`` with your local setup in this ``select.py`` file. Credentials are read from the ``AWS_ACCESS_KEY_ID`` and ``AWS_SECRET_ACCESS_KEY`` environment variables.
 
 ```py
 #!/usr/bin/env/env python3
@@ -42,8 +42,6 @@ import boto3
 
 s3 = boto3.client('s3',
                   endpoint_url='http://localhost:9000',
-                  aws_access_key_id='obstor',
-                  aws_secret_access_key='obstor123',
                   region_name='us-east-1')
 
 r = s3.select_object_content(
@@ -88,7 +86,7 @@ $ rclone config create obstor s3 provider=Other endpoint=http://localhost:9000 a
 
 Now let us proceed to run our select example to query for `Location` which matches `United States`.
 ```sh
-$ python3 select.py
+$ AWS_ACCESS_KEY_ID=obstor AWS_SECRET_ACCESS_KEY=obstor123 python3 select.py
 840,United States of America,2,Medium,1950,1950.5,79233.218,79571.179,158804.395
 
 840,United States of America,2,Medium,1951,1951.5,80178.933,80726.116,160905.035

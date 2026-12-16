@@ -104,6 +104,13 @@ func (statement Statement) isValid() error {
 	}
 
 	for action := range statement.Actions {
+		if action == AllActions {
+			// Allow only condition keys common to every action for "s3:*".
+			if keyDiff := statement.Conditions.Keys().Difference(condition.NewKeySet(condition.CommonKeys...)); !keyDiff.IsEmpty() {
+				return Errorf("unsupported condition keys '%v' used for action '%v'", keyDiff, action)
+			}
+			continue
+		}
 		if action.isObjectAction() {
 			if !statement.Resources.objectResourceExists() {
 				return Errorf("unsupported Resource found %v for action %v", statement.Resources, action)

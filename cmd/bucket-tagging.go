@@ -61,11 +61,17 @@ func bucketProtocols(bucket string) bucketProtocolConfig {
 	}
 	meta, err := globalBucketMetadataSys.GetConfig(bucket)
 	if err != nil {
-		return cfg
+		// Use defaults for missing settings. Fail closed on unexpected errors.
+		var notImplemented NotImplemented
+		if errors.Is(err, errConfigNotFound) || errors.Is(err, errInvalidArgument) || errors.Is(err, errServerNotInitialized) ||
+			errors.As(err, &notImplemented) || isErrBucketNotFound(err) {
+			return cfg
+		}
+		return bucketProtocolConfig{}
 	}
 	settings, err := meta.protocolSettings()
 	if err != nil {
-		return cfg
+		return bucketProtocolConfig{}
 	}
 	return settings
 }

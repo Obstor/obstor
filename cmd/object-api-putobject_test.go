@@ -601,3 +601,48 @@ func BenchmarkParallelPutObject25MbFS(b *testing.B) {
 func BenchmarkParallelPutObject25MbErasure(b *testing.B) {
 	benchmarkPutObjectParallel(b, "Erasure", 25*humanize.MiByte)
 }
+
+func TestPutObjectNoOverwrite(t *testing.T) {
+	ExecObjectLayerTest(t, testPutObjectNoOverwrite)
+}
+
+// Conditional PUT and multipart completion allow one writer.
+func testPutObjectNoOverwrite(obj ObjectLayer, instanceType string, t TestErrHandler) {
+	ctx := context.Background()
+	bucket := "no-overwrite"
+	if err := obj.MakeBucketWithLocation(ctx, bucket, BucketOptions{}); err != nil {
+		t.Fatalf("%s: %v", instanceType, err)
+	}
+	put := func(object, body string) error {
+		_, err := obj.PutObject(ctx, bucket, object, mustGetPutObjReader(t, bytes.NewReader([]byte(body)), int64(len(body)), "", ""), ObjectOptions{NoOverwrite: true})
+		return err
+	}
+	if err := put("chunk", "first"); err != nil {
+		t.Fatalf("%s: first write: %v", instanceType, err)
+	}
+	if err := put("chunk", "second"); !isErrPreconditionFailed(err) {
+		t.Fatalf("%s: second write = %v, want PreConditionFailed", instanceType, err)
+	}
+	if oi, err := obj.GetObjectInfo(ctx, bucket, "chunk", ObjectOptions{}); err != nil || oi.Size != int64(len("first")) {
+		t.Fatalf("%s: object size = %d (%v), want the first write", instanceType, oi.Size, err)
+	}
+
+	complete := func(object string) error {
+		uploadID, err := obj.NewMultipartUpload(ctx, bucket, object, ObjectOptions{})
+		if err != nil {
+			return err
+		}
+		pi, err := obj.PutObjectPart(ctx, bucket, object, uploadID, 1, mustGetPutObjReader(t, bytes.NewReader([]byte("part")), 4, "", ""), ObjectOptions{})
+		if err != nil {
+			return err
+		}
+		_, err = obj.CompleteMultipartUpload(ctx, bucket, object, uploadID, []CompletePart{{PartNumber: 1, ETag: pi.ETag}}, ObjectOptions{NoOverwrite: true})
+		return err
+	}
+	if err := complete("pack"); err != nil {
+		t.Fatalf("%s: first complete: %v", instanceType, err)
+	}
+	if err := complete("pack"); !isErrPreconditionFailed(err) {
+		t.Fatalf("%s: second complete = %v, want PreConditionFailed", instanceType, err)
+	}
+}

@@ -57,8 +57,6 @@ var globalHandlers = []mux.MiddlewareFunc{
 	setReservedBucketHandler,
 	// Redirect some pre-defined browser request paths to a static location prefix.
 	setBrowserRedirectHandler,
-	// Adds 'crossdomain.xml' policy handler to serve legacy flash clients.
-	setCrossDomainPolicy,
 	// Limits all header sizes to a maximum fixed limit
 	setRequestHeaderSizeLimitHandler,
 	// Limits all requests size to a maximum fixed limit

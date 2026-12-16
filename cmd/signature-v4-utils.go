@@ -55,7 +55,7 @@ func skipContentSha256Cksum(r *http.Request) bool {
 
 	// If x-amz-content-sha256 is set and the value is not
 	// 'UNSIGNED-PAYLOAD' we should validate the content sha256.
-	return !ok || v[0] == unsignedPayload
+	return !ok || v[0] == unsignedPayload || v[0] == unsignedPayloadTrailer
 }
 
 // Returns SHA256 for calculating canonical-request.
@@ -148,6 +148,17 @@ func extractSignedHeaders(signedHeaders []string, r *http.Request) (http.Header,
 	// if not return ErrUnsignedHeaders. "host" is mandatory.
 	if !contains(signedHeaders, "host") {
 		return nil, ErrUnsignedHeaders
+	}
+	for name := range reqHeaders {
+		if !strings.HasPrefix(name, "X-Amz-") && !strings.HasPrefix(name, "X-Obstor-") {
+			continue
+		}
+		if name == xhttp.AmzContentSha256 || name == "X-Amz-Cf-Id" {
+			continue
+		}
+		if !contains(signedHeaders, strings.ToLower(name)) {
+			return nil, ErrUnsignedHeaders
+		}
 	}
 	extractedSignedHeaders := make(http.Header)
 	for _, header := range signedHeaders {

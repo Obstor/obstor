@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"sort"
 
+	"github.com/obstor/obstor/cmd/config/compress"
+
 	"github.com/obstor/obstor/cmd/logger"
 	"github.com/obstor/obstor/pkg/bucket/versioning"
 	iampolicy "github.com/obstor/obstor/pkg/iam/policy"
@@ -28,11 +30,21 @@ type BucketFeaturesRep struct {
 	Replication        bool   `json:"replication"`
 	ReplicationDefault string `json:"replicationDefault"`
 	Regions            int    `json:"regions"`
+	Compression        bool   `json:"compression"`
+	CompressionDefault string `json:"compressionDefault"`
 }
 
 // Match metadata and SSE gates so console offers supported controls
 func bucketFeatures() BucketFeaturesRep {
+	globalCompressConfigMu.Lock()
+	compressionDefault := bucketCompressionOff
+	if globalCompressConfig.Enabled {
+		compressionDefault = globalCompressConfig.Algorithm
+	}
+	globalCompressConfigMu.Unlock()
 	return BucketFeaturesRep{
+		Compression:        !globalIsBackend,
+		CompressionDefault: compressionDefault,
 		Versioning:         globalIsErasure,
 		ObjectLock:         globalIsErasure,
 		Quota:              !globalIsBackend,
@@ -86,6 +98,7 @@ type GetBucketConfigRep struct {
 	Encryption  *bool           `json:"encryption"`
 	Tags        []WebTag        `json:"tags"`
 	Replication *string         `json:"replication"`
+	Compression *string         `json:"compression"`
 }
 
 // Authenticate once, admin actions use empty bucket as admin API does
@@ -179,6 +192,8 @@ func (web *webAPIHandlers) GetBucketConfig(r *http.Request, args *GetBucketConfi
 			override = p.String()
 		}
 		reply.Replication = &override
+		compression := globalBucketMetadataSys.compression(bucket)
+		reply.Compression = &compression
 	}
 	if canSSE {
 		_, err := globalBucketSSEConfigSys.Get(bucket)
@@ -325,6 +340,41 @@ func (web *webAPIHandlers) SetBucketReplication(r *http.Request, args *SetBucket
 	go func() {
 		logger.LogIf(GlobalContext, rebalanceReplicas(GlobalContext, objectAPI, args.BucketName))
 	}()
+	reply.UIVersion = Version
+	return nil
+}
+
+type SetBucketCompressionArgs struct {
+	BucketName  string `json:"bucketName"`
+	Compression string `json:"compression"`
+}
+
+// SetBucketCompression sets bucket override for new writes.
+func (web *webAPIHandlers) SetBucketCompression(r *http.Request, args *SetBucketCompressionArgs, reply *WebGenericRep) error {
+	ctx := newWebContext(r, args, "WebSetBucketCompression")
+	objectAPI := web.ObjectAPI()
+	if objectAPI == nil {
+		return toJSONError(ctx, errServerNotInitialized)
+	}
+	if _, err := webAdminAuth(r, iampolicy.ConfigUpdateAdminAction); err != nil {
+		return toJSONError(ctx, err)
+	}
+	passWebActivityGate(r)
+	if isReservedOrInvalidBucket(args.BucketName, false) {
+		return toJSONError(ctx, errInvalidBucketName, args.BucketName)
+	}
+	if globalIsBackend {
+		return toJSONError(ctx, NotImplemented{})
+	}
+	if c := args.Compression; c != "" && c != bucketCompressionOff && c != bucketCompressionDedup && !compress.ValidAlgorithm(c) {
+		return &json2.Error{Message: "compression must be empty, off, s2, zstd or dedup"}
+	}
+	if _, err := objectAPI.GetBucketInfo(ctx, args.BucketName); err != nil {
+		return toJSONError(ctx, err, args.BucketName)
+	}
+	if err := globalBucketMetadataSys.Update(args.BucketName, bucketCompressionFile, []byte(args.Compression)); err != nil {
+		return toJSONError(ctx, err, args.BucketName)
+	}
 	reply.UIVersion = Version
 	return nil
 }

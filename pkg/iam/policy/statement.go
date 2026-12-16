@@ -47,7 +47,7 @@ func (statement Statement) IsAllowed(args Args) bool {
 			}
 
 			resource += args.ObjectName
-		} else {
+		} else if !args.Action.changesBucket() {
 			resource += "/"
 		}
 

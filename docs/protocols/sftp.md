@@ -1,14 +1,14 @@
 # SFTP Protocol
 
-Obstor includes a built-in SFTP server that allows any standard SFTP client to access your object storage. This enables legacy applications, automated file transfers, and users who prefer SFTP workflows to interact with S3-compatible storage seamlessly.
+Obstor includes a built-in SFTP server. Any standard SFTP client can read and write objects in buckets that have SFTP access turned on.
 
 ## Features
 
 - **Native SFTP protocol support**: no external SFTP server required
 - **S3-compatible backend**: files uploaded via SFTP are stored as S3 objects
 - **Standard authentication**: uses Obstor IAM credentials for SFTP access
-- **Bucket mapping**: each SFTP user's home directory maps to a bucket
-- **Large file support**: handles files of any size with multipart uploads
+- **Bucket mapping**: each top-level directory is a bucket
+- **Per-bucket switch**: a bucket is reachable over SFTP only after SFTP access is turned on for it in the console
 
 ## Quick Start
 
@@ -18,7 +18,7 @@ Start Obstor with the SFTP flag enabled:
 
 ```bash
 export OBSTOR_ROOT_USER=admin
-export OBSTOR_ROOT_PASSWORD=password
+export OBSTOR_ROOT_PASSWORD=choose-a-long-password
 obstor server /data --sftp-address :9002
 ```
 
@@ -32,11 +32,7 @@ Use any standard SFTP client to connect:
 sftp -P 9002 admin@localhost
 ```
 
-Or use the `sftp://` protocol URL:
-
-```
-sftp://admin:password@localhost:9002
-```
+The password is the secret key of the account. Create the bucket through the S3 API or the console first, then turn on SFTP access in the bucket's settings.
 
 ### 3. Transfer Files
 
@@ -46,7 +42,7 @@ Once connected, standard SFTP commands work as expected:
 sftp> ls
 sftp> put myfile.txt mybucket/myfile.txt
 sftp> get mybucket/myfile.txt localfile.txt
-sftp> mkdir mybucket
+sftp> mkdir mybucket/reports
 sftp> rm mybucket/myfile.txt
 ```
 
@@ -62,10 +58,10 @@ obstor server /data --sftp-address :2222
 
 ### SSH Host Keys
 
-Obstor auto-generates SSH host keys on first startup. To use custom host keys:
+Obstor generates an ed25519 host key on first startup and reuses it afterwards. A host key file that exists but cannot be parsed stops the SFTP server instead of being replaced. To use your own host key:
 
 ```bash
-obstor server /data --sftp-address :9002 --sftp-ssh-key /path/to/ssh_host_rsa_key
+obstor server /data --sftp-address :9002 --sftp-ssh-key /path/to/ssh_host_ed25519_key
 ```
 
 ### TLS with SFTP
@@ -109,12 +105,20 @@ The SFTP server works with all standard SFTP clients:
 | rclone | Cross-platform | Supported |
 | Paramiko (Python) | Cross-platform | Supported |
 
-## Limitations
+## Behavior and Limits
 
-- SFTP does not support S3-specific features like object versioning, lifecycle rules, or multipart listing
-- Symbolic links are not supported
-- File permissions are mapped to S3 ACLs where possible
-- Maximum concurrent SFTP connections depend on server resources
+- Buckets cannot be created or removed over SFTP. Use the S3 API or the console.
+- Uploads replace the whole object. Append and resume of a partial upload are refused.
+- Versioned buckets keep a new version per upload, and `rm` writes a delete marker, the same as over S3.
+- Buckets with object lock cannot be changed over SFTP. Buckets that require encryption cannot be written over SFTP.
+- Hard bucket quotas apply. An upload is checked against the quota every 32 MiB.
+- Policy conditions such as `aws:SourceIp` apply to SFTP sessions.
+- Bucket notifications fire for uploads, downloads, renames and deletes.
+- Access is checked again every 30 seconds during a transfer. A disabled or deleted account loses its open transfers.
+- Rename copies the object and deletes the source. User metadata and content type are kept; tags are not.
+- Symbolic and hard links are not supported. `chmod`, `chown` and `touch` succeed without effect.
+- Failed logins are rate limited per account and per client address: 5 attempts, then one per second.
+- One client address may hold 16 connections. One session may hold 32 uploads open.
 
 ## Explore Further
 

@@ -134,10 +134,11 @@ func (l *activityLog) Start(ctx context.Context, objAPI ObjectLayer) {
 	if l == nil {
 		return
 	}
+	l.admin.Start(ctx, objAPI)
 	if objAPI != nil && !globalIsBackend {
 		l.flushMu.Lock()
 		l.mu.Lock()
-		l.objAPI, l.nodeKey = objAPI, activityNodeKey(l.node)
+		l.objAPI, l.nodeKey = objAPI, l.keyPrefix+activityNodeKey(l.node)
 		l.mu.Unlock()
 		err := l.load(ctx)
 		l.mu.Lock()
@@ -240,6 +241,9 @@ func (l *activityLog) Flush(ctx context.Context) error {
 	if l == nil {
 		return nil
 	}
+	if err := l.admin.Flush(ctx); err != nil {
+		defer func() { l.flushAdminErr(err) }()
+	}
 	l.flushMu.Lock()
 	defer l.flushMu.Unlock()
 	l.drain()
@@ -300,6 +304,11 @@ func (l *activityLog) Flush(ctx context.Context) error {
 	return firstErr
 }
 
+// flushAdminErr logs failed admin flushes. Status reads errors from the admin log.
+func (l *activityLog) flushAdminErr(err error) {
+	logger.LogOnceIf(GlobalContext, fmt.Errorf("admin activity flush: %w", err), "activity-flush-admin")
+}
+
 // Save segment and track first seq, caller holds flushMu
 func (l *activityLog) writeSegment(ctx context.Context, objAPI ObjectLayer, nodeKey string, first uint64, events []activityEvent) error {
 	data, err := encodeActivitySegment(events)
@@ -344,6 +353,13 @@ func (l *activityLog) Status() activityStatus {
 	st := activityStatus{LoadFailed: l.loadFailed}
 	if l.lastFlushErr != nil {
 		st.LastFlushErr = l.lastFlushErr.Error()
+	}
+	if l.admin != nil {
+		ast := l.admin.Status()
+		st.LoadFailed = st.LoadFailed || ast.LoadFailed
+		if st.LastFlushErr == "" {
+			st.LastFlushErr = ast.LastFlushErr
+		}
 	}
 	return st
 }

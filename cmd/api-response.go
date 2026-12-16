@@ -715,10 +715,11 @@ func generateListMultipartUploadsResponse(bucket string, multipartsInfo ListMult
 func generateMultiDeleteResponse(quiet bool, deletedObjects []DeletedObject, errs []DeleteError) DeleteObjectsResponse {
 	deleteResp := DeleteObjectsResponse{}
 	if !quiet {
-		deleteResp.DeletedObjects = deletedObjects
-	}
-	if len(errs) == len(deletedObjects) {
-		deleteResp.DeletedObjects = nil
+		for _, dobj := range deletedObjects {
+			if dobj.ObjectName != "" {
+				deleteResp.DeletedObjects = append(deleteResp.DeletedObjects, dobj)
+			}
+		}
 	}
 	deleteResp.Errors = errs
 	return deleteResp

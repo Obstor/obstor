@@ -393,7 +393,7 @@ func transitionObject(ctx context.Context, objectAPI ObjectLayer, objInfo Object
 		return err
 	}
 	oi := gr.ObjInfo
-	if oi.TransitionStatus == lifecycle.TransitionComplete {
+	if oi.TransitionStatus == lifecycle.TransitionComplete || oi.UserDefined[ReservedMetadataPrefix+"compression"] == compressionAlgorithmDedup {
 		_ = gr.Close()
 		return nil
 	}

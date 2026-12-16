@@ -137,6 +137,8 @@ func (sys *BucketMetadataSys) Update(bucket string, configFile string, configDat
 		meta.QuotaConfigJSON = configData
 	case bucketReplicaPolicyFile:
 		meta.ReplicaPolicy = string(configData)
+	case bucketCompressionFile:
+		meta.Compression = string(configData)
 	case objectLockConfig:
 		if !globalIsErasure && !globalIsDistErasure {
 			return NotImplemented{}
@@ -327,6 +329,14 @@ func (sys *BucketMetadataSys) replicaPolicy(bucket string) (placement.Policy, bo
 		return placement.Policy{}, false
 	}
 	return *meta.replicaPolicy, true
+}
+
+func (sys *BucketMetadataSys) compression(bucket string) string {
+	if sys == nil {
+		return ""
+	}
+	meta, _ := sys.Get(bucket)
+	return meta.Compression
 }
 
 // GetQuotaConfig returns configured bucket quota

@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"math/rand"
 	"net/http"
 	"reflect"
 	"strconv"
@@ -606,7 +607,7 @@ func TestS2CompressReader(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			buf := make([]byte, 100) // make small buffer to ensure multiple reads are required for large case
 
-			r := newS2CompressReader(bytes.NewReader(tt.data), int64(len(tt.data)))
+			r := newCompressReader(compressionAlgorithmV2, "", bytes.NewReader(tt.data), int64(len(tt.data)))
 			defer r.Close()
 
 			var rdrBuf bytes.Buffer
@@ -645,5 +646,55 @@ func TestS2CompressReader(t *testing.T) {
 				t.Errorf("roundtrip failed\n\t%q\n\t%q", tt.data, decBuf.Bytes())
 			}
 		})
+	}
+}
+
+func TestCompressAlgorithmsRoundTrip(t *testing.T) {
+	data := bytes.Repeat([]byte("incremental backup block "), 100000)
+	for _, algo := range []string{compressionAlgorithmV2, compressionAlgorithmZstd} {
+		for _, skip := range []int64{0, 1, 1<<20 + 7, int64(len(data))} {
+			r := newCompressReader(algo, "", bytes.NewReader(data), int64(len(data)))
+			packed, err := io.ReadAll(r)
+			if err != nil {
+				t.Fatal(algo, err)
+			}
+			if len(packed) >= len(data)/2 {
+				t.Fatalf("%s: %d bytes packed to %d", algo, len(data), len(packed))
+			}
+			// Two concatenated streams model a two-part multipart object.
+			dec, done, err := newDecompressReader(algo, "", bytes.NewReader(append(packed, packed...)), skip)
+			if err != nil {
+				t.Fatal(algo, err)
+			}
+			got, err := io.ReadAll(dec)
+			done()
+			if err != nil || !bytes.Equal(got, append(data[skip:], data...)) {
+				t.Fatalf("%s skip %d: mismatch, err %v", algo, skip, err)
+			}
+		}
+		// A short body must fail, not store a truncated object.
+		if _, err := io.ReadAll(newCompressReader(algo, "", bytes.NewReader(data[:10]), 20)); err == nil {
+			t.Fatalf("%s: short body accepted", algo)
+		}
+	}
+}
+
+func TestSampleCompression(t *testing.T) {
+	random := make([]byte, 200<<10)
+	rand.New(rand.NewSource(1)).Read(random)
+	for name, tc := range map[string]struct {
+		data []byte
+		want string
+	}{
+		"random": {random, ""},
+		"text":   {bytes.Repeat([]byte("hello, world "), 20000), "x"},
+		"tiny":   {[]byte("ab"), ""},
+		"empty":  {nil, "x"},
+	} {
+		algo, r := sampleCompression("x", bytes.NewReader(tc.data))
+		got, err := io.ReadAll(r)
+		if algo != tc.want || err != nil || !bytes.Equal(got, tc.data) {
+			t.Errorf("%s: algo %q want %q, err %v, body intact %v", name, algo, tc.want, err, bytes.Equal(got, tc.data))
+		}
 	}
 }

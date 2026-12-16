@@ -132,7 +132,7 @@ func testBucketFeaturesWebHandler(obj ObjectLayer, instanceType string, t TestEr
 	if err := rootWebRPC(t, router, "BucketFeatures", &WebGenericArgs{}, &rep); err != nil {
 		t.Fatalf("%s: %v", instanceType, err)
 	}
-	want := BucketFeaturesRep{UIVersion: Version, Versioning: erasure, ObjectLock: erasure, Quota: true, Tags: true, Replication: erasure, ReplicationDefault: "off", Regions: 1}
+	want := BucketFeaturesRep{UIVersion: Version, Versioning: erasure, ObjectLock: erasure, Quota: true, Tags: true, Replication: erasure, ReplicationDefault: "off", Regions: 1, Compression: true, CompressionDefault: "off"}
 	if rep != want {
 		t.Fatalf("%s: features = %+v, want %+v", instanceType, rep, want)
 	}
@@ -149,7 +149,7 @@ func TestBucketFeaturesBackend(t *testing.T) {
 	defer useTestKMS(t)()
 	globalIsBackend, globalAutoEncryption = true, true
 
-	want := BucketFeaturesRep{AutoEncryption: true, Backend: true, ReplicationDefault: "off", Regions: 1}
+	want := BucketFeaturesRep{AutoEncryption: true, Backend: true, ReplicationDefault: "off", Regions: 1, CompressionDefault: "off"}
 	if got := bucketFeatures(); got != want {
 		t.Fatalf("backend features = %+v, want %+v", got, want)
 	}
@@ -524,5 +524,48 @@ func testMakeBucketBroadcastWebHandler(obj ObjectLayer, instanceType string, t T
 	defer mu.Unlock()
 	if len(reloaded) != 1 || reloaded[0] != bucket {
 		t.Fatalf("%s: peer reloads = %v, want [%s]", instanceType, reloaded, bucket)
+	}
+}
+
+func TestWebHandlerSetBucketCompression(t *testing.T) {
+	ExecObjectLayerTest(t, testSetBucketCompressionWebHandler)
+}
+
+// Bucket override beats the server config in both directions
+func testSetBucketCompressionWebHandler(obj ObjectLayer, instanceType string, t TestErrHandler) {
+	defer pinBucketGlobals(instanceType)()
+	router := initTestWebRPCEndPoint(obj)
+	bucket := makeTestBucket(t, obj, BucketOptions{})
+	set := func(v string) error {
+		return rootWebRPC(t, router, "SetBucketCompression", &SetBucketCompressionArgs{BucketName: bucket, Compression: v}, &WebGenericRep{})
+	}
+	algo := func() string { return compressionFor(http.Header{}, bucket, "dump.sql") }
+	server := func(enabled bool) {
+		globalCompressConfigMu.Lock()
+		globalCompressConfig.Enabled = enabled
+		globalCompressConfigMu.Unlock()
+	}
+	defer server(globalCompressConfig.Enabled)
+
+	server(false)
+	if got := algo(); got != "" {
+		t.Fatalf("%s: server off, no override = %q, want raw", instanceType, got)
+	}
+	if err := set("zstd"); err != nil || algo() != compressionAlgorithmZstd {
+		t.Fatalf("%s: zstd override = %v, algo %q", instanceType, err, algo())
+	}
+	var rep GetBucketConfigRep
+	if err := rootWebRPC(t, router, "GetBucketConfig", &GetBucketConfigArgs{BucketName: bucket}, &rep); err != nil || rep.Compression == nil || *rep.Compression != "zstd" {
+		t.Fatalf("%s: config read = %v, %v", instanceType, err, rep.Compression)
+	}
+	server(true)
+	if err := set("off"); err != nil || algo() != "" {
+		t.Fatalf("%s: off override = %v, algo %q", instanceType, err, algo())
+	}
+	if err := set(""); err != nil || algo() != compressionAlgorithmV2 {
+		t.Fatalf("%s: inherit = %v, algo %q", instanceType, err, algo())
+	}
+	if err := set("gzip"); err == nil {
+		t.Fatalf("%s: unknown algorithm accepted", instanceType)
 	}
 }

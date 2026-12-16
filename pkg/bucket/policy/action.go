@@ -243,8 +243,11 @@ var supportedActions = map[Action]struct{}{
 // IsValid - checks if action is valid or not.
 func (action Action) IsValid() bool {
 	_, ok := supportedActions[action]
-	return ok
+	return ok || action == AllActions
 }
+
+// AllActions is the sole wildcard, "s3:*"
+const AllActions Action = "s3:*"
 
 // MarshalJSON - encodes Action to JSON data.
 func (action Action) MarshalJSON() ([]byte, error) {

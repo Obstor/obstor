@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -32,6 +33,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	xhttp "github.com/obstor/obstor/cmd/http"
@@ -383,7 +385,7 @@ func parseReleaseData(data string) (sha256Sum []byte, releaseTime time.Time, rel
 
 	fields := strings.Fields(data)
 	if len(fields) != 2 {
-		err = fmt.Errorf("unknown release data `%s`", data)
+		err = errors.New("unknown release data")
 		return sha256Sum, releaseTime, releaseInfo, err
 	}
 
@@ -416,7 +418,7 @@ func parseReleaseData(data string) (sha256Sum []byte, releaseTime time.Time, rel
 func getUpdateTransport(timeout time.Duration) http.RoundTripper {
 	var updateTransport http.RoundTripper = &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
-		DialContext:           xhttp.NewCustomDialContext(timeout),
+		DialContext:           (&net.Dialer{Timeout: timeout, Control: updateDialControl}).DialContext,
 		IdleConnTimeout:       timeout,
 		TLSHandshakeTimeout:   timeout,
 		ExpectContinueTimeout: timeout,
@@ -426,6 +428,18 @@ func getUpdateTransport(timeout time.Duration) http.RoundTripper {
 		DisableCompression: true,
 	}
 	return updateTransport
+}
+
+func updateDialControl(_, address string, _ syscall.RawConn) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return err
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
+		return fmt.Errorf("update URL resolves to a disallowed address %s", host)
+	}
+	return nil
 }
 
 func getLatestReleaseTime(u *url.URL, timeout time.Duration, mode string) (sha256Sum []byte, releaseTime time.Time, err error) {
@@ -509,7 +523,7 @@ func getUpdateReaderFromURL(u *url.URL, transport http.RoundTripper, mode string
 func doUpdate(u *url.URL, _ time.Time, sha256Sum []byte, releaseInfo string, mode string) (err error) {
 	transport := getUpdateTransport(30 * time.Second)
 	var reader io.ReadCloser
-	// CVE-2022-35919: Only allow HTTP(S) update URLs to prevent arbitrary file reads.
+	// Only allow HTTP(S) update URLs
 	if u.Scheme == "https" || u.Scheme == "http" {
 		reader, err = getUpdateReaderFromURL(u, transport, mode)
 		if err != nil {

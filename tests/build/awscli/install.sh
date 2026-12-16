@@ -17,6 +17,6 @@
 #
 
 # Let AWS CLI select its matching botocore release and upgrade deps
-AWSCLI_VERSION="1.46.1"
+AWSCLI_VERSION="1.46.3"
 python3 -m pip install --break-system-packages --no-cache-dir --upgrade --upgrade-strategy eager \
 	"awscli==${AWSCLI_VERSION}"

@@ -78,7 +78,7 @@ func storageServerRequestValidate(r *http.Request) error {
 		return errAuthentication
 	}
 
-	owner := claims.AccessKey == globalActiveCred.AccessKey || claims.Subject == globalActiveCred.AccessKey
+	owner := claims.AccessKey == globalActiveCred.AccessKey
 	if !owner {
 		return errAuthentication
 	}
@@ -623,6 +623,11 @@ func (s *storageRESTServer) DeleteVersionsHandler(w http.ResponseWriter, r *http
 	totalVersions, err := strconv.Atoi(vars.Get(storageRESTTotalVersions))
 	if err != nil {
 		s.writeErrorResponse(w, err)
+		return
+	}
+	// Cap peer bulk delete counts before allocating storage.
+	if totalVersions < 0 || totalVersions > maxDeleteList {
+		s.writeErrorResponse(w, errInvalidArgument)
 		return
 	}
 

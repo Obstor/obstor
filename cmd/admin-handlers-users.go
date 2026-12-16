@@ -157,11 +157,12 @@ func (a adminAPIHandlers) GetUserInfo(w http.ResponseWriter, r *http.Request) {
 
 	implicitPerm := name == accessKey
 	if !implicitPerm {
+		// Checked as the calling credential, so a service account or session policy is honored.
 		if !globalIAMSys.IsAllowed(iampolicy.Args{
-			AccountName:     accessKey,
+			AccountName:     cred.AccessKey,
 			Groups:          cred.Groups,
 			Action:          iampolicy.GetUserAdminAction,
-			ConditionValues: getConditionValues(r, "", accessKey, claims),
+			ConditionValues: getConditionValues(r, "", cred.AccessKey, claims),
 			IsOwner:         owner,
 			Claims:          claims,
 		}) {
@@ -191,13 +192,13 @@ func (a adminAPIHandlers) UpdateGroupMembers(w http.ResponseWriter, r *http.Requ
 
 	defer logger.AuditLog(ctx, w, r, mustGetClaimsFromToken(r))
 
-	objectAPI, _ := validateAdminUsersReq(ctx, w, r, iampolicy.AddUserToGroupAdminAction)
+	objectAPI, cred := validateAdminUsersReq(ctx, w, r, iampolicy.AddUserToGroupAdminAction)
 	if objectAPI == nil {
 		return
 	}
 
 	defer func() { _ = r.Body.Close() }()
-	data, err := io.ReadAll(r.Body)
+	data, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if err != nil {
 		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrInvalidRequest), r.URL)
 		return
@@ -210,6 +211,15 @@ func (a adminAPIHandlers) UpdateGroupMembers(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	logger.GetReqInfo(ctx).SetTags("subject", updReq.Group)
+
+	if !updReq.IsRemove {
+		// Joining a group grants its policies, so the same limit as attaching them applies.
+		groupPolicies, _ := globalIAMSys.PolicyDBGet(updReq.Group, true)
+		if !adminCanGrantPolicies(r, cred, groupPolicies) {
+			writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
+			return
+		}
+	}
 
 	if updReq.IsRemove {
 		err = globalIAMSys.RemoveUsersFromGroup(updReq.Group, updReq.Members)
@@ -292,14 +302,19 @@ func (a adminAPIHandlers) SetGroupStatus(w http.ResponseWriter, r *http.Request)
 
 	defer logger.AuditLog(ctx, w, r, mustGetClaimsFromToken(r))
 
-	objectAPI, _ := validateAdminUsersReq(ctx, w, r, iampolicy.EnableGroupAdminAction)
-	if objectAPI == nil {
-		return
-	}
-
 	vars := mux.Vars(r)
 	group := vars["group"]
 	status := vars["status"]
+
+	// The permission checked follows the requested state: disabling needs admin:DisableGroup.
+	action := iampolicy.AdminAction(iampolicy.EnableGroupAdminAction)
+	if status != statusEnabled {
+		action = iampolicy.DisableGroupAdminAction
+	}
+	objectAPI, _ := validateAdminUsersReq(ctx, w, r, action)
+	if objectAPI == nil {
+		return
+	}
 	logger.GetReqInfo(ctx).SetTags("subject", group)
 
 	var err error
@@ -331,14 +346,19 @@ func (a adminAPIHandlers) SetUserStatus(w http.ResponseWriter, r *http.Request) 
 
 	defer logger.AuditLog(ctx, w, r, mustGetClaimsFromToken(r))
 
-	objectAPI, _ := validateAdminUsersReq(ctx, w, r, iampolicy.EnableUserAdminAction)
-	if objectAPI == nil {
-		return
-	}
-
 	vars := mux.Vars(r)
 	accessKey := vars["accessKey"]
 	status := vars["status"]
+
+	// The permission checked follows the requested state: disabling needs admin:DisableUser.
+	action := iampolicy.AdminAction(iampolicy.EnableUserAdminAction)
+	if madmin.AccountStatus(status) != madmin.AccountEnabled {
+		action = iampolicy.DisableUserAdminAction
+	}
+	objectAPI, _ := validateAdminUsersReq(ctx, w, r, action)
+	if objectAPI == nil {
+		return
+	}
 	logger.GetReqInfo(ctx).SetTags("subject", accessKey)
 
 	// This API is not allowed to lookup accessKey user status
@@ -383,14 +403,13 @@ func (a adminAPIHandlers) AddUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// CVE-2023-27589: Never allow creating a user with the same access key
-	// as root credentials, regardless of who the caller is.
+	// Never allow creating user with same access key as root creds
 	if isRootCredAccessKey(accessKey) {
 		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
 		return
 	}
 
-	if (cred.IsTemp() || cred.IsServiceAccount()) && cred.ParentUser == accessKey {
+	if (cred.IsTemp() || cred.IsServiceAccount()) && (cred.ParentUser == accessKey || cred.AccessKey == accessKey) {
 		// Incoming access key matches parent user then we should
 		// reject password change requests.
 		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrAddUserInvalidArgument), r.URL)
@@ -399,15 +418,12 @@ func (a adminAPIHandlers) AddUser(w http.ResponseWriter, r *http.Request) {
 
 	implicitPerm := accessKey == cred.AccessKey
 	if !implicitPerm {
-		parentUser := cred.ParentUser
-		if parentUser == "" {
-			parentUser = cred.AccessKey
-		}
+		// Checked as the calling credential, so a service account or session policy is honored.
 		if !globalIAMSys.IsAllowed(iampolicy.Args{
-			AccountName:     parentUser,
+			AccountName:     cred.AccessKey,
 			Groups:          cred.Groups,
 			Action:          iampolicy.CreateUserAdminAction,
-			ConditionValues: getConditionValues(r, "", parentUser, claims),
+			ConditionValues: getConditionValues(r, "", cred.AccessKey, claims),
 			IsOwner:         owner,
 			Claims:          claims,
 		}) {
@@ -451,7 +467,7 @@ func (a adminAPIHandlers) AddUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// CVE-2021-43858: Do not allow policy to be set via AddUser API.
+	// Do not allow policy to be set via AddUser API.
 	uinfo.PolicyName = ""
 
 	if err = globalIAMSys.CreateUser(accessKey, uinfo); err != nil {
@@ -519,7 +535,7 @@ func (a adminAPIHandlers) AddServiceAccount(w http.ResponseWriter, r *http.Reque
 
 	targetUser = createReq.TargetUser
 
-	// CVE-2022-24842: Only allow creating service accounts for yourself,
+	// Only allow creating service accounts for yourself,
 	// unless the caller has explicit admin permission. Never allow targeting
 	// a different user without CreateServiceAccountAdminAction.
 	if targetUser != "" && targetUser != cred.AccessKey {
@@ -658,11 +674,6 @@ func (a adminAPIHandlers) UpdateServiceAccount(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	if _, _, err := globalIAMSys.GetServiceAccount(ctx, accessKey); err != nil {
-		writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
-		return
-	}
-
 	// CVE-2024-24747: Service accounts must not be allowed to update
 	// service accounts (including themselves) to prevent privilege escalation
 	// through inherited admin:* permissions.
@@ -682,6 +693,11 @@ func (a adminAPIHandlers) UpdateServiceAccount(w http.ResponseWriter, r *http.Re
 		return
 	}
 	logger.GetReqInfo(ctx).SetTags("subject", accessKey)
+
+	if _, _, err := globalIAMSys.GetServiceAccount(ctx, accessKey); err != nil {
+		writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
+		return
+	}
 
 	password := cred.SecretKey
 	reqBytes, err := madmin.DecryptData(password, io.LimitReader(r.Body, r.ContentLength))
@@ -745,19 +761,26 @@ func (a adminAPIHandlers) InfoServiceAccount(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	svcAccount, policy, err := globalIAMSys.GetServiceAccount(ctx, accessKey)
-	if err != nil {
-		writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
-		return
-	}
-
-	if !globalIAMSys.IsAllowed(iampolicy.Args{
+	canList := globalIAMSys.IsAllowed(iampolicy.Args{
 		AccountName:     cred.AccessKey,
 		Action:          iampolicy.ListServiceAccountsAdminAction,
 		ConditionValues: getConditionValues(r, "", cred.AccessKey, claims),
 		IsOwner:         owner,
 		Claims:          claims,
-	}) {
+	})
+
+	svcAccount, policy, err := globalIAMSys.GetServiceAccount(ctx, accessKey)
+	if err != nil {
+		// Without list permission a missing account looks the same as someone else's.
+		if !canList {
+			writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
+			return
+		}
+		writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
+		return
+	}
+
+	if !canList {
 		requestUser := cred.AccessKey
 		if cred.ParentUser != "" {
 			requestUser = cred.ParentUser
@@ -832,12 +855,6 @@ func (a adminAPIHandlers) ListServiceAccounts(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	// Disallow creating service accounts by root user.
-	if owner {
-		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrAdminAccountNotEligible), r.URL)
-		return
-	}
-
 	var targetAccount string
 
 	user := r.URL.Query().Get("user")
@@ -907,12 +924,6 @@ func (a adminAPIHandlers) DeleteServiceAccount(w http.ResponseWriter, r *http.Re
 	cred, claims, owner, s3Err := validateAdminSignature(ctx, r, "")
 	if s3Err != ErrNone {
 		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
-		return
-	}
-
-	// Disallow creating service accounts by root user.
-	if owner {
-		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrAdminAccountNotEligible), r.URL)
 		return
 	}
 
@@ -1053,10 +1064,12 @@ func (a adminAPIHandlers) AccountInfoHandler(w http.ResponseWriter, r *http.Requ
 
 	accountName := cred.AccessKey
 	var policies []string
-	switch globalIAMSys.usersSysType {
-	case ObstorUsersSysType:
+	switch {
+	case owner:
+		// The root account has no policy mapping; it is allowed everything.
+	case globalIAMSys.usersSysType == ObstorUsersSysType:
 		policies, err = globalIAMSys.PolicyDBGet(accountName, false)
-	case LDAPUsersSysType:
+	case globalIAMSys.usersSysType == LDAPUsersSysType:
 		parentUser := accountName
 		if cred.ParentUser != "" {
 			parentUser = cred.ParentUser
@@ -1252,7 +1265,7 @@ func (a adminAPIHandlers) SetPolicyForUserOrGroup(w http.ResponseWriter, r *http
 
 	defer logger.AuditLog(ctx, w, r, mustGetClaimsFromToken(r))
 
-	objectAPI, _ := validateAdminUsersReq(ctx, w, r, iampolicy.AttachPolicyAdminAction)
+	objectAPI, cred := validateAdminUsersReq(ctx, w, r, iampolicy.AttachPolicyAdminAction)
 	if objectAPI == nil {
 		return
 	}
@@ -1262,6 +1275,12 @@ func (a adminAPIHandlers) SetPolicyForUserOrGroup(w http.ResponseWriter, r *http
 	entityName := vars["userOrGroup"]
 	isGroup := vars["isGroup"] == "true"
 	logger.GetReqInfo(ctx).SetTags("subject", entityName)
+
+	// Attaching a policy the caller does not hold would let a delegated admin raise their own rights.
+	if !adminCanGrantPolicies(r, cred, splitCSV(policyName)) {
+		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
+		return
+	}
 
 	if !isGroup {
 		ok, _, err := globalIAMSys.IsTempUser(entityName)

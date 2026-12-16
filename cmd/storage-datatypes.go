@@ -22,6 +22,7 @@ import (
 )
 
 //go:generate msgp -file=$GOFILE
+//msgp:limit arrays:131072 maps:131072
 
 // DiskInfo is an extended type which returns current
 // disk usage per path.
@@ -102,6 +103,10 @@ type FileInfoVersions struct {
 func (f *FileInfoVersions) findVersionIndex(v string) int {
 	if f == nil || v == "" {
 		return -1
+	}
+	if v == nullVersionID {
+		// Listings report as null but stored as empty string
+		v = ""
 	}
 	for i, ver := range f.Versions {
 		if ver.VersionID == v {

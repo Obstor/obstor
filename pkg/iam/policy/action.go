@@ -18,6 +18,8 @@
 package iampolicy
 
 import (
+	"strings"
+
 	"github.com/obstor/obstor/pkg/bucket/policy/condition"
 	"github.com/obstor/obstor/pkg/wildcard"
 )
@@ -251,6 +253,13 @@ func (action Action) isObjectAction() bool {
 		}
 	}
 	return false
+}
+
+// changesBucket reports whether an action mutates a bucket.
+func (action Action) changesBucket() bool {
+	name := string(action)
+	return strings.HasPrefix(name, "s3:") && !action.isObjectAction() &&
+		!strings.HasPrefix(name, "s3:Get") && !strings.HasPrefix(name, "s3:List") && name != string(HeadBucketAction)
 }
 
 // Match - matches action name with action patter.

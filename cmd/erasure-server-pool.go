@@ -289,6 +289,24 @@ func (z *erasureServerPools) getPoolIdxExisting(ctx context.Context, bucket, obj
 	return -1, toObjectErr(errFileNotFound, bucket, object)
 }
 
+// lockNoOverwrite locks a key and checks all pools.
+func (z *erasureServerPools) lockNoOverwrite(ctx *context.Context, bucket, object string) (unlock func(), err error) {
+	lk := z.NewNSLock(bucket, pathJoin(object, ".if-none-match"))
+	lctx, err := lk.GetLock(*ctx, globalOperationTimeout)
+	if err != nil {
+		return nil, err
+	}
+	for _, pool := range z.serverPools {
+		_, err := pool.GetObjectInfo(lctx, bucket, object, ObjectOptions{})
+		if err = checkNoOverwrite(err); err != nil {
+			lk.Unlock()
+			return nil, err
+		}
+	}
+	*ctx = lctx
+	return lk.Unlock, nil
+}
+
 // getPoolIdx returns the found previous object and its corresponding pool idx,
 // if none are found falls back to most available space pool.
 func (z *erasureServerPools) getPoolIdx(ctx context.Context, bucket, object string, size int64) (idx int, err error) {
@@ -748,6 +766,14 @@ func (z *erasureServerPools) PutObject(ctx context.Context, bucket string, objec
 		return z.serverPools[0].PutObject(ctx, bucket, object, data, opts)
 	}
 
+	if opts.NoOverwrite {
+		unlock, err := z.lockNoOverwrite(&ctx, bucket, object)
+		if err != nil {
+			return ObjectInfo{}, err
+		}
+		defer unlock()
+	}
+
 	idx, err := z.getPoolIdx(ctx, bucket, object, data.Size())
 	if err != nil {
 		return ObjectInfo{}, err
@@ -779,17 +805,31 @@ func (z *erasureServerPools) DeleteObjects(ctx context.Context, bucket string, o
 	derrs := make([]error, len(objects))
 	dobjects := make([]DeletedObject, len(objects))
 	objSets := set.NewStringSet()
+	// Validate object names before locking or sending deletes to drives.
+	valid := make([]ObjectToDelete, 0, len(objects))
+	validIdx := make([]int, 0, len(objects))
 	for i := range derrs {
 		objects[i].ObjectName = encodeDirObject(objects[i].ObjectName)
 
-		derrs[i] = checkDelObjArgs(ctx, bucket, objects[i].ObjectName)
+		if derrs[i] = checkDelObjArgs(ctx, bucket, objects[i].ObjectName); derrs[i] != nil {
+			continue
+		}
 		objSets.Add(objects[i].ObjectName)
+		valid = append(valid, objects[i])
+		validIdx = append(validIdx, i)
+	}
+	if len(valid) == 0 {
+		return dobjects, derrs
 	}
 
 	poolObjIdxMap := map[int][]ObjectToDelete{}
 	origIndexMap := map[int][]int{}
-	if !z.SinglePool() {
-		for j, obj := range objects {
+	if z.SinglePool() {
+		poolObjIdxMap[0] = valid
+		origIndexMap[0] = validIdx
+	} else {
+		for k, obj := range valid {
+			j := validIdx[k]
 			idx, err := z.getPoolIdxExisting(ctx, bucket, obj.ObjectName)
 			if isErrObjectNotFound(err) {
 				derrs[j] = err
@@ -819,12 +859,11 @@ func (z *erasureServerPools) DeleteObjects(ctx context.Context, bucket string, o
 	}
 	defer multiDeleteLock.Unlock()
 
-	if z.SinglePool() {
-		return z.serverPools[0].DeleteObjects(ctx, bucket, objects, opts)
-	}
-
 	for idx, pool := range z.serverPools {
 		objs := poolObjIdxMap[idx]
+		if len(objs) == 0 {
+			continue
+		}
 		orgIndexes := origIndexMap[idx]
 		deletedObjects, errs := pool.DeleteObjects(ctx, bucket, objs, opts)
 		for i, derr := range errs {
@@ -1199,6 +1238,14 @@ func (z *erasureServerPools) CompleteMultipartUpload(ctx context.Context, bucket
 
 	if z.SinglePool() {
 		return z.serverPools[0].CompleteMultipartUpload(ctx, bucket, object, uploadID, uploadedParts, opts)
+	}
+
+	if opts.NoOverwrite {
+		unlock, err := z.lockNoOverwrite(&ctx, bucket, object)
+		if err != nil {
+			return objInfo, err
+		}
+		defer unlock()
 	}
 
 	for _, pool := range z.serverPools {

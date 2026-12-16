@@ -34,13 +34,18 @@ const (
 
 // Versioning - Configuration for bucket versioning.
 type Versioning struct {
-	XMLNS   string   `xml:"xmlns,attr,omitempty"`
-	XMLName xml.Name `xml:"VersioningConfiguration"`
-	Status  State    `xml:"Status,omitempty"`
+	XMLNS            string     `xml:"xmlns,attr,omitempty"`
+	XMLName          xml.Name   `xml:"VersioningConfiguration"`
+	Status           State      `xml:"Status,omitempty"`
+	ExcludedPrefixes []struct{} `xml:"ExcludedPrefixes,omitempty"`
+	ExcludeFolders   bool       `xml:"ExcludeFolders,omitempty"`
 }
 
 // Validate - validates the versioning configuration
 func (v Versioning) Validate() error {
+	if len(v.ExcludedPrefixes) > 0 || v.ExcludeFolders {
+		return Errorf("ExcludedPrefixes and ExcludeFolders are not supported")
+	}
 	switch v.Status {
 	case Enabled, Suspended:
 	default:

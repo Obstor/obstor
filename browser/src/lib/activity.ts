@@ -78,6 +78,7 @@ const LABELS: Record<string, string> = {
   SetBucketVersioning: "Set versioning",
   SetBucketQuota: "Set quota",
   SetBucketReplication: "Set replication",
+  SetBucketCompression: "Set compression",
   SetBucketEncryption: "Set encryption",
   SetBucketTags: "Set bucket tags",
   AddUser: "Create user",

@@ -26,7 +26,6 @@ import (
 	"strings"
 
 	"github.com/obstor/obstor-go/v7/pkg/set"
-	"github.com/obstor/obstor/pkg/auth"
 	"github.com/obstor/obstor/pkg/env"
 	"github.com/obstor/obstor/pkg/madmin"
 )
@@ -387,11 +386,11 @@ var (
 	DefaultCredentialKVS = KVS{
 		KV{
 			Key:   AccessKey,
-			Value: auth.DefaultAccessKey,
+			Value: "",
 		},
 		KV{
 			Key:   SecretKey,
-			Value: auth.DefaultSecretKey,
+			Value: "",
 		},
 	}
 
@@ -402,20 +401,6 @@ var (
 		},
 	}
 )
-
-// LookupCreds - lookup credentials from config.
-func LookupCreds(kv KVS) (auth.Credentials, error) {
-	if err := CheckValidKeys(CredentialsSubSys, kv, DefaultCredentialKVS); err != nil {
-		return auth.Credentials{}, err
-	}
-	accessKey := kv.Get(AccessKey)
-	secretKey := kv.Get(SecretKey)
-	if accessKey == "" || secretKey == "" {
-		accessKey = auth.DefaultAccessKey
-		secretKey = auth.DefaultSecretKey
-	}
-	return auth.CreateCredentials(accessKey, secretKey)
-}
 
 var validRegionRegex = regexp.MustCompile("^[a-zA-Z][a-zA-Z0-9-_-]+$")
 

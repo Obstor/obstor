@@ -38,17 +38,21 @@ import (
 //
 // This list should be kept alphabetically sorted, do not hastily edit.
 var resourceList = []string{
+	"accelerate",
 	"acl",
 	"cors",
 	"delete",
 	"encryption",
+	"events",
 	"legal-hold",
 	"lifecycle",
 	"location",
 	"logging",
 	"notification",
+	"object-lock",
 	"partNumber",
 	"policy",
+	"policyStatus",
 	"requestPayment",
 	"response-cache-control",
 	"response-content-disposition",
@@ -56,6 +60,7 @@ var resourceList = []string{
 	"response-content-language",
 	"response-content-type",
 	"response-expires",
+	"restore",
 	"retention",
 	"select",
 	"select-type",
@@ -105,11 +110,22 @@ func unescapeQueries(encodedQuery string) (unescapedQueries []string, err error)
 	return unescapedQueries, nil
 }
 
-// doesPresignV2SignatureMatch - Verify query headers with presigned signature
-//   - http://docs.aws.amazon.com/AmazonS3/latest/dev/RESTAuthentication.html#RESTAuthenticationQueryStringAuth
-//
-// returns ErrNone if matches. S3 errors otherwise.
+// Detect unsigned X-Obstor-* headers.
+func hasUnsignedV2Headers(r *http.Request) bool {
+	for name := range r.Header {
+		if strings.HasPrefix(name, "X-Obstor-") {
+			return true
+		}
+	}
+	return false
+}
+
+// doesPresignV2SignatureMatch verifies a Signature V2 presigned request.
+// http://docs.aws.amazon.com/AmazonS3/latest/dev/RESTAuthentication.html#RESTAuthenticationQueryStringAuth
 func doesPresignV2SignatureMatch(r *http.Request) APIErrorCode {
+	if hasUnsignedV2Headers(r) {
+		return ErrUnsignedHeaders
+	}
 	// r.RequestURI will have raw encoded URI as sent by the client.
 	tokens := strings.SplitN(r.RequestURI, "?", 2)
 	encodedResource := tokens[0]
@@ -246,6 +262,9 @@ func validateV2AuthHeader(r *http.Request) (auth.Credentials, APIErrorCode) {
 }
 
 func doesSignV2Match(r *http.Request) APIErrorCode {
+	if hasUnsignedV2Headers(r) {
+		return ErrUnsignedHeaders
+	}
 	v2Auth := r.Header.Get(xhttp.Authorization)
 	cred, apiError := validateV2AuthHeader(r)
 	if apiError != ErrNone {

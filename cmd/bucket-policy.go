@@ -121,6 +121,16 @@ func getConditionValues(r *http.Request, lc string, username string, claims map[
 		args["LocationConstraint"] = []string{lc}
 	}
 
+	// Keep server-derived condition values authoritative.
+	derived := make(map[string]struct{}, len(args))
+	for key := range args {
+		derived[strings.ToLower(key)] = struct{}{}
+	}
+	isDerived := func(key string) bool {
+		_, ok := derived[strings.ToLower(key)]
+		return ok
+	}
+
 	cloneHeader := r.Header.Clone()
 
 	for _, objLock := range []string{
@@ -135,6 +145,9 @@ func getConditionValues(r *http.Request, lc string, username string, claims map[
 	}
 
 	for key, values := range cloneHeader {
+		if isDerived(key) {
+			continue
+		}
 		if existingValues, found := args[key]; found {
 			args[key] = append(existingValues, values...)
 		} else {
@@ -159,6 +172,9 @@ func getConditionValues(r *http.Request, lc string, username string, claims map[
 	}
 
 	for key, values := range cloneURLValues {
+		if isDerived(key) {
+			continue
+		}
 		if existingValues, found := args[key]; found {
 			args[key] = append(existingValues, values...)
 		} else {
@@ -169,7 +185,7 @@ func getConditionValues(r *http.Request, lc string, username string, claims map[
 	// JWT specific values
 	for k, v := range claims {
 		vStr, ok := v.(string)
-		if ok {
+		if ok && !isDerived(k) {
 			// Special case for AD/LDAP STS users
 			if k == ldapUser {
 				args["user"] = []string{vStr}

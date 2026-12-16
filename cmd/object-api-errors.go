@@ -655,6 +655,17 @@ func (e PreConditionFailed) Error() string {
 	return "At least one of the pre-conditions you specified did not hold"
 }
 
+// checkNoOverwrite applies If-None-Match: * to a locked lookup.
+func checkNoOverwrite(lookupErr error) error {
+	switch {
+	case lookupErr == nil:
+		return PreConditionFailed{}
+	case isErrObjectNotFound(lookupErr), isErrVersionNotFound(lookupErr):
+		return nil
+	}
+	return lookupErr
+}
+
 func isErrPreconditionFailed(err error) bool {
 	_, ok := err.(PreConditionFailed)
 	return ok

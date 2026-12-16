@@ -17,10 +17,9 @@
 package sftp
 
 import (
+	"crypto/ed25519"
 	"crypto/rand"
-	"crypto/rsa"
 	"crypto/subtle"
-	"crypto/x509"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -28,6 +27,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -47,6 +47,33 @@ const (
 )
 
 var sftpActiveConns int64
+
+// Limit concurrent connections per source address.
+const sftpMaxConnsPerIP = 16
+
+var sftpConnsPerIP = struct {
+	sync.Mutex
+	m map[string]int
+}{m: map[string]int{}}
+
+// Reserve a slot if ip is below its limit.
+func sftpAcquireIP(ip string) bool {
+	sftpConnsPerIP.Lock()
+	defer sftpConnsPerIP.Unlock()
+	if sftpConnsPerIP.m[ip] >= sftpMaxConnsPerIP {
+		return false
+	}
+	sftpConnsPerIP.m[ip]++
+	return true
+}
+
+func sftpReleaseIP(ip string) {
+	sftpConnsPerIP.Lock()
+	defer sftpConnsPerIP.Unlock()
+	if sftpConnsPerIP.m[ip]--; sftpConnsPerIP.m[ip] <= 0 {
+		delete(sftpConnsPerIP.m, ip)
+	}
+}
 
 // Wrap net.Conn at the time of last successful read or write
 type activityConn struct {
@@ -126,22 +153,38 @@ func Start() {
 				continue
 			}
 
-			if atomic.LoadInt64(&sftpActiveConns) >= sftpMaxConnections {
+			ip := remoteIP(conn.RemoteAddr())
+			if atomic.LoadInt64(&sftpActiveConns) >= sftpMaxConnections || !sftpAcquireIP(ip) {
 				_ = conn.Close()
 				continue
 			}
 			atomic.AddInt64(&sftpActiveConns, 1)
 			go func() {
 				defer atomic.AddInt64(&sftpActiveConns, -1)
+				defer sftpReleaseIP(ip)
 				handleSFTPConnection(conn, sshConfig)
 			}()
 		}
 	}()
 }
 
+// Extract the host from a connection address when present.
+func remoteIP(addr net.Addr) string {
+	host, _, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		return addr.String()
+	}
+	return host
+}
+
 func sftpPasswordCallback(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
 	accessKey := c.User()
 	secretKey := string(pass)
+
+	ip := remoteIP(c.RemoteAddr())
+	if len(accessKey) > 256 || obstor.SFTPLoginBlocked(ip, accessKey) {
+		return nil, fmt.Errorf("too many login attempts")
+	}
 
 	activeCred := obstor.GetActiveCred()
 	keyMatch := subtle.ConstantTimeCompare([]byte(accessKey), []byte(activeCred.AccessKey)) == 1
@@ -166,6 +209,7 @@ func sftpPasswordCallback(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, er
 		}
 	}
 
+	obstor.SFTPLoginFailed(ip, accessKey)
 	return nil, fmt.Errorf("invalid credentials")
 }
 
@@ -230,6 +274,7 @@ func handleSFTPConnection(conn net.Conn, config *ssh.ServerConfig) {
 		}(requests)
 
 		driver := newSFTPDriver(sshConn.User())
+		driver.remoteIP = remoteIP(sshConn.RemoteAddr())
 		server := xsftp.NewRequestServer(channel, xsftp.Handlers{
 			FileGet:  driver,
 			FilePut:  driver,
@@ -262,22 +307,26 @@ func loadOrGenerateHostKey(hostKeyPath string) (ssh.Signer, error) {
 	// Auto-generate and persist a host key.
 	autoKeyPath := filepath.Join(obstor.GetCertsDir().Get(), "sftp_host_key")
 	if keyBytes, err := os.ReadFile(autoKeyPath); err == nil {
+		// Reject damaged host keys to preserve the identity clients trust.
 		signer, err := ssh.ParsePrivateKey(keyBytes)
-		if err == nil {
-			return signer, nil
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse host key %s: %w", autoKeyPath, err)
 		}
+		return signer, nil
+	} else if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("failed to read host key %s: %w", autoKeyPath, err)
 	}
 
 	logger.Info("Generating SFTP host key at %s", autoKeyPath)
-	key, err := rsa.GenerateKey(rand.Reader, 4096)
+	_, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate host key: %w", err)
 	}
-
-	keyBytes := pem.EncodeToMemory(&pem.Block{
-		Type:  "RSA PRIVATE KEY",
-		Bytes: x509.MarshalPKCS1PrivateKey(key),
-	})
+	block, err := ssh.MarshalPrivateKey(key, "")
+	if err != nil {
+		return nil, fmt.Errorf("failed to encode host key: %w", err)
+	}
+	keyBytes := pem.EncodeToMemory(block)
 
 	if err := os.WriteFile(autoKeyPath, keyBytes, 0600); err != nil {
 		return nil, fmt.Errorf("failed to save host key: %w", err)

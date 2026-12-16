@@ -715,6 +715,13 @@ func (fs *FSObjects) CompleteMultipartUpload(ctx context.Context, bucket string,
 	}
 	defer destLock.Unlock()
 
+	if opts.NoOverwrite {
+		_, err := fs.getObjectInfo(ctx, bucket, object)
+		if err = checkNoOverwrite(toObjectErr(err, bucket, object)); err != nil {
+			return oi, err
+		}
+	}
+
 	bucketMetaDir := pathJoin(fs.fsPath, obstorMetaBucket, bucketMetaPrefix)
 	fsMetaPath := pathJoin(bucketMetaDir, bucket, object, fs.metaJSONFile)
 	metaFile, err := fs.rwPool.Write(fsMetaPath)

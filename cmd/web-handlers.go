@@ -41,27 +41,21 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gorilla/mux"
-	"github.com/klauspost/compress/zip"
 	obstor "github.com/obstor/obstor-go/v7"
 	obstorpolicy "github.com/obstor/obstor-go/v7/pkg/policy"
 	"github.com/obstor/obstor-go/v7/pkg/s3utils"
 
 	"github.com/obstor/obstor/cmd/config/dns"
 	"github.com/obstor/obstor/cmd/config/identity/openid"
-	"github.com/obstor/obstor/cmd/crypto"
 	xhttp "github.com/obstor/obstor/cmd/http"
 	"github.com/obstor/obstor/cmd/logger"
 	"github.com/obstor/obstor/pkg/auth"
 	"github.com/obstor/obstor/pkg/bucket/lifecycle"
-	objectlock "github.com/obstor/obstor/pkg/bucket/object/lock"
 	"github.com/obstor/obstor/pkg/bucket/policy"
-	"github.com/obstor/obstor/pkg/etag"
 	"github.com/obstor/obstor/pkg/event"
 	"github.com/obstor/obstor/pkg/handlers"
 	"github.com/obstor/obstor/pkg/hash"
 	iampolicy "github.com/obstor/obstor/pkg/iam/policy"
-	"github.com/obstor/obstor/pkg/ioutil"
 	"github.com/obstor/obstor/pkg/madmin"
 	"github.com/obstor/obstor/pkg/rpc/json2"
 )
@@ -266,9 +260,9 @@ func (web *webAPIHandlers) ListServers(r *http.Request, args *ListServersArgs, r
 	if limit <= 0 {
 		limit = 10
 	}
-	end := offset + limit
-	if end > len(servers) {
-		end = len(servers)
+	end := len(servers)
+	if limit < end-offset {
+		end = offset + limit
 	}
 
 	for _, node := range servers[offset:end] {
@@ -1206,7 +1200,14 @@ func (web *webAPIHandlers) Login(r *http.Request, args *LoginArgs, reply *LoginR
 	if args.Username != globalActiveCred.AccessKey && !globalIAMSys.Initialized() {
 		return toJSONError(ctx, errServerNotInitialized)
 	}
+	// Count only failed logins toward the limit.
+	if len(args.Username) > 256 || globalWebLoginThrottle.loginBlocked(handlers.GetSourceIP(r), args.Username) {
+		return toJSONError(ctx, errAuthentication)
+	}
 	token, err := authenticateWeb(args.Username, args.Password)
+	if err != nil {
+		globalWebLoginThrottle.loginFailed(handlers.GetSourceIP(r), args.Username)
+	}
 	if err == errInvalidAccessKeyID {
 		// Same reply as wrong secret hides unknown keys
 		err = errAuthentication
@@ -1318,483 +1319,6 @@ func (web *webAPIHandlers) SetAuth(r *http.Request, args *SetAuthArgs, reply *Se
 	return nil
 }
 
-// URLTokenReply contains the reply for CreateURLToken.
-type URLTokenReply struct {
-	Token     string `json:"token"`
-	UIVersion string `json:"uiVersion"`
-}
-
-// CreateURLToken creates a URL token (short-lived) for GET requests.
-func (web *webAPIHandlers) CreateURLToken(r *http.Request, args *WebGenericArgs, reply *URLTokenReply) error {
-	ctx := newWebContext(r, args, "WebCreateURLToken")
-	claims, owner, authErr := webRequestAuthenticate(r)
-	if authErr != nil {
-		return toJSONError(ctx, authErr)
-	}
-
-	creds := globalActiveCred
-	if !owner {
-		var ok bool
-		creds, ok = globalIAMSys.GetUser(claims.AccessKey)
-		if !ok {
-			return toJSONError(ctx, errInvalidAccessKeyID)
-		}
-	}
-
-	if creds.SessionToken != "" {
-		// Use the same session token for URL token.
-		reply.Token = creds.SessionToken
-	} else {
-		token, err := authenticateURL(creds.AccessKey, creds.SecretKey)
-		if err != nil {
-			return toJSONError(ctx, err)
-		}
-		reply.Token = token
-	}
-
-	reply.UIVersion = Version
-	return nil
-}
-
-// Upload - file upload handler.
-func (web *webAPIHandlers) Upload(w http.ResponseWriter, r *http.Request) {
-	// Keep reply status for activity logs
-	lw := logger.NewResponseWriter(w)
-	w = lw
-	ctx := newContext(r, w, "WebUpload")
-
-	// Obtain the claims here if possible, for audit logging.
-	claims, owner, authErr := webRequestAuthenticate(r)
-
-	permitted := false
-	defer func() {
-		logger.AuditLog(ctx, w, r, claims.Map())
-		accessKey := ""
-		if authErr == nil {
-			accessKey = claims.AccessKey
-		}
-		reqInfo := logger.GetReqInfo(ctx)
-		recordConsoleActivity(activityEvent{
-			AccessKey: accessKey,
-			API:       "WebUpload",
-			Bucket:    reqInfo.BucketName,
-			Object:    reqInfo.ObjectName,
-			Status:    lw.StatusCode,
-		}, permitted)
-	}()
-
-	objectAPI := web.ObjectAPI()
-	if objectAPI == nil {
-		writeWebErrorResponse(w, errServerNotInitialized)
-		return
-	}
-
-	vars := mux.Vars(r)
-	bucket := vars["bucket"]
-	object, err := unescapePath(vars["object"])
-	if err != nil {
-		writeWebErrorResponse(w, err)
-		return
-	}
-
-	retPerms := ErrAccessDenied
-	holdPerms := ErrAccessDenied
-	if authErr != nil {
-		if authErr == errNoAuthToken {
-			// Check if anonymous (non-owner) has access to upload objects.
-			if !globalPolicySys.IsAllowed(policy.Args{
-				Action:          policy.PutObjectAction,
-				BucketName:      bucket,
-				ConditionValues: getConditionValues(r, "", "", nil),
-				IsOwner:         false,
-				ObjectName:      object,
-			}) {
-				writeWebErrorResponse(w, errAuthentication)
-				return
-			}
-		} else {
-			writeWebErrorResponse(w, authErr)
-			return
-		}
-	}
-
-	// For authenticated users apply IAM policy.
-	if authErr == nil {
-		if !globalIAMSys.IsAllowed(iampolicy.Args{
-			AccountName:     claims.AccessKey,
-			Action:          iampolicy.PutObjectAction,
-			BucketName:      bucket,
-			ConditionValues: getConditionValues(r, "", claims.AccessKey, claims.Map()),
-			IsOwner:         owner,
-			ObjectName:      object,
-			Claims:          claims.Map(),
-		}) {
-			writeWebErrorResponse(w, errAuthentication)
-			return
-		}
-		permitted = true
-		if globalIAMSys.IsAllowed(iampolicy.Args{
-			AccountName:     claims.AccessKey,
-			Action:          iampolicy.PutObjectRetentionAction,
-			BucketName:      bucket,
-			ConditionValues: getConditionValues(r, "", claims.AccessKey, claims.Map()),
-			IsOwner:         owner,
-			ObjectName:      object,
-			Claims:          claims.Map(),
-		}) {
-			retPerms = ErrNone
-		}
-		if globalIAMSys.IsAllowed(iampolicy.Args{
-			AccountName:     claims.AccessKey,
-			Action:          iampolicy.PutObjectLegalHoldAction,
-			BucketName:      bucket,
-			ConditionValues: getConditionValues(r, "", claims.AccessKey, claims.Map()),
-			IsOwner:         owner,
-			ObjectName:      object,
-			Claims:          claims.Map(),
-		}) {
-			holdPerms = ErrNone
-		}
-	}
-
-	// Check if bucket is a reserved bucket name or invalid.
-	if isReservedOrInvalidBucket(bucket, false) {
-		writeWebErrorResponse(w, errInvalidBucketName)
-		return
-	}
-
-	// Check if bucket encryption is enabled
-	_, err = globalBucketSSEConfigSys.Get(bucket)
-	if (globalAutoEncryption || err == nil) && !crypto.SSEC.IsRequested(r.Header) {
-		r.Header.Set(xhttp.AmzServerSideEncryption, xhttp.AmzEncryptionAES)
-	}
-
-	// Require Content-Length to be set in the request
-	size := r.ContentLength
-	if size < 0 {
-		writeWebErrorResponse(w, errSizeUnspecified)
-		return
-	}
-
-	if err := enforceBucketQuota(ctx, bucket, size); err != nil {
-		writeWebErrorResponse(w, err)
-		return
-	}
-
-	// Extract incoming metadata if any.
-	metadata, err := extractMetadata(ctx, r)
-	if err != nil {
-		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL, guessIsBrowserReq(r))
-		return
-	}
-
-	var pReader *PutObjReader
-	var reader io.Reader = r.Body
-	actualSize := size
-
-	hashReader, err := hash.NewReader(reader, size, "", "", actualSize)
-	if err != nil {
-		writeWebErrorResponse(w, err)
-		return
-	}
-
-	if objectAPI.IsCompressionSupported() && isCompressible(r.Header, object) && size > 0 {
-		// Storing the compression metadata.
-		metadata[ReservedMetadataPrefix+"compression"] = compressionAlgorithmV2
-		metadata[ReservedMetadataPrefix+"actual-size"] = strconv.FormatInt(actualSize, 10)
-
-		actualReader, err := hash.NewReader(reader, actualSize, "", "", actualSize)
-		if err != nil {
-			writeWebErrorResponse(w, err)
-			return
-		}
-
-		// Set compression metrics.
-		size = -1 // Since compressed size is un-predictable.
-		s2c := newS2CompressReader(actualReader, actualSize)
-		defer s2c.Close()
-		reader = etag.Wrap(s2c, actualReader)
-		hashReader, err = hash.NewReader(reader, size, "", "", actualSize)
-		if err != nil {
-			writeWebErrorResponse(w, err)
-			return
-		}
-	}
-
-	pReader = NewPutObjReader(hashReader)
-	// Get backend encryption options
-	opts, err := putOpts(ctx, r, bucket, object, metadata)
-	if err != nil {
-		writeErrorResponseHeadersOnly(w, toAPIError(ctx, err))
-		return
-	}
-
-	if objectAPI.IsEncryptionSupported() {
-		if _, ok := crypto.IsRequested(r.Header); ok && !HasSuffix(object, SlashSeparator) { // handle SSE requests
-			var (
-				objectEncryptionKey crypto.ObjectKey
-				encReader           io.Reader
-			)
-			encReader, objectEncryptionKey, err = EncryptRequest(hashReader, r, bucket, object, metadata)
-			if err != nil {
-				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL, guessIsBrowserReq(r))
-				return
-			}
-			info := ObjectInfo{Size: size}
-			// Do not try to verify encrypted content
-			hashReader, err = hash.NewReader(etag.Wrap(encReader, hashReader), info.EncryptedSize(), "", "", size)
-			if err != nil {
-				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL, guessIsBrowserReq(r))
-				return
-			}
-			pReader, err = pReader.WithEncryption(hashReader, &objectEncryptionKey)
-			if err != nil {
-				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL, guessIsBrowserReq(r))
-				return
-			}
-		}
-	}
-
-	// Ensure that metadata does not contain sensitive information
-	crypto.RemoveSensitiveEntries(metadata)
-
-	putObject := objectAPI.PutObject
-	getObjectInfo := objectAPI.GetObjectInfo
-	if web.CacheAPI() != nil {
-		putObject = web.CacheAPI().PutObject
-		getObjectInfo = web.CacheAPI().GetObjectInfo
-	}
-
-	// Enforce object retention rules
-	retentionMode, retentionDate, _, s3Err := checkPutObjectLockAllowed(ctx, r, bucket, object, getObjectInfo, retPerms, holdPerms)
-	if s3Err != ErrNone {
-		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL, guessIsBrowserReq(r))
-		return
-	}
-	if retentionMode != "" {
-		opts.UserDefined[strings.ToLower(xhttp.AmzObjectLockMode)] = string(retentionMode)
-		opts.UserDefined[strings.ToLower(xhttp.AmzObjectLockRetainUntilDate)] = retentionDate.UTC().Format(iso8601TimeFormat)
-	}
-
-	objInfo, err := putObject(GlobalContext, bucket, object, pReader, opts)
-	if err != nil {
-		writeWebErrorResponse(w, err)
-		return
-	}
-	if objectAPI.IsEncryptionSupported() {
-		switch kind, _ := crypto.IsEncrypted(objInfo.UserDefined); kind {
-		case crypto.S3:
-			w.Header().Set(xhttp.AmzServerSideEncryption, xhttp.AmzEncryptionAES)
-		case crypto.SSEC:
-			w.Header().Set(xhttp.AmzServerSideEncryptionCustomerAlgorithm, r.Header.Get(xhttp.AmzServerSideEncryptionCustomerAlgorithm))
-			w.Header().Set(xhttp.AmzServerSideEncryptionCustomerKeyMD5, r.Header.Get(xhttp.AmzServerSideEncryptionCustomerKeyMD5))
-		}
-	}
-
-	reqParams := extractReqParams(r)
-	reqParams["accessKey"] = claims.GetAccessKey()
-
-	// Notify object created event.
-	sendEvent(eventArgs{
-		EventName:    event.ObjectCreatedPut,
-		BucketName:   bucket,
-		Object:       objInfo,
-		ReqParams:    reqParams,
-		RespElements: extractRespElements(w),
-		UserAgent:    r.UserAgent(),
-		Host:         handlers.GetSourceIP(r),
-	})
-}
-
-// Download - file download handler.
-func (web *webAPIHandlers) Download(w http.ResponseWriter, r *http.Request) {
-	ctx := newContext(r, w, "WebDownload")
-
-	claims, owner, authErr := webTokenAuthenticate(r.URL.Query().Get("token"))
-	defer logger.AuditLog(ctx, w, r, claims.Map())
-
-	objectAPI := web.ObjectAPI()
-	if objectAPI == nil {
-		writeWebErrorResponse(w, errServerNotInitialized)
-		return
-	}
-
-	vars := mux.Vars(r)
-
-	bucket := vars["bucket"]
-	object, err := unescapePath(vars["object"])
-	if err != nil {
-		writeWebErrorResponse(w, err)
-		return
-	}
-
-	getRetPerms := ErrAccessDenied
-	legalHoldPerms := ErrAccessDenied
-
-	if authErr != nil {
-		if authErr == errNoAuthToken {
-			// Check if anonymous (non-owner) has access to download objects.
-			if !globalPolicySys.IsAllowed(policy.Args{
-				Action:          policy.GetObjectAction,
-				BucketName:      bucket,
-				ConditionValues: getConditionValues(r, "", "", nil),
-				IsOwner:         false,
-				ObjectName:      object,
-			}) {
-				writeWebErrorResponse(w, errAuthentication)
-				return
-			}
-			if globalPolicySys.IsAllowed(policy.Args{
-				Action:          policy.GetObjectRetentionAction,
-				BucketName:      bucket,
-				ConditionValues: getConditionValues(r, "", "", nil),
-				IsOwner:         false,
-				ObjectName:      object,
-			}) {
-				getRetPerms = ErrNone
-			}
-			if globalPolicySys.IsAllowed(policy.Args{
-				Action:          policy.GetObjectLegalHoldAction,
-				BucketName:      bucket,
-				ConditionValues: getConditionValues(r, "", "", nil),
-				IsOwner:         false,
-				ObjectName:      object,
-			}) {
-				legalHoldPerms = ErrNone
-			}
-		} else {
-			writeWebErrorResponse(w, authErr)
-			return
-		}
-	}
-
-	// For authenticated users apply IAM policy.
-	if authErr == nil {
-		if !globalIAMSys.IsAllowed(iampolicy.Args{
-			AccountName:     claims.AccessKey,
-			Action:          iampolicy.GetObjectAction,
-			BucketName:      bucket,
-			ConditionValues: getConditionValues(r, "", claims.AccessKey, claims.Map()),
-			IsOwner:         owner,
-			ObjectName:      object,
-			Claims:          claims.Map(),
-		}) {
-			writeWebErrorResponse(w, errAuthentication)
-			return
-		}
-		if globalIAMSys.IsAllowed(iampolicy.Args{
-			AccountName:     claims.AccessKey,
-			Action:          iampolicy.GetObjectRetentionAction,
-			BucketName:      bucket,
-			ConditionValues: getConditionValues(r, "", claims.AccessKey, claims.Map()),
-			IsOwner:         owner,
-			ObjectName:      object,
-			Claims:          claims.Map(),
-		}) {
-			getRetPerms = ErrNone
-		}
-		if globalIAMSys.IsAllowed(iampolicy.Args{
-			AccountName:     claims.AccessKey,
-			Action:          iampolicy.GetObjectLegalHoldAction,
-			BucketName:      bucket,
-			ConditionValues: getConditionValues(r, "", claims.AccessKey, claims.Map()),
-			IsOwner:         owner,
-			ObjectName:      object,
-			Claims:          claims.Map(),
-		}) {
-			legalHoldPerms = ErrNone
-		}
-	}
-
-	// Check if bucket is a reserved bucket name or invalid.
-	if isReservedOrInvalidBucket(bucket, false) {
-		writeWebErrorResponse(w, errInvalidBucketName)
-		return
-	}
-
-	getObjectNInfo := objectAPI.GetObjectNInfo
-	if web.CacheAPI() != nil {
-		getObjectNInfo = web.CacheAPI().GetObjectNInfo
-	}
-
-	var opts ObjectOptions
-	gr, err := getObjectNInfo(ctx, bucket, object, nil, r.Header, readLock, opts)
-	if err != nil {
-		writeWebErrorResponse(w, err)
-		return
-	}
-	defer func() { _ = gr.Close() }()
-
-	objInfo := gr.ObjInfo
-
-	// Filter object lock metadata if permission does not permit
-	objInfo.UserDefined = objectlock.FilterObjectLockMetadata(objInfo.UserDefined, getRetPerms != ErrNone, legalHoldPerms != ErrNone)
-
-	if objectAPI.IsEncryptionSupported() {
-		if _, err = DecryptObjectInfo(&objInfo, r); err != nil {
-			writeWebErrorResponse(w, err)
-			return
-		}
-	}
-
-	// Set encryption response headers
-	if objectAPI.IsEncryptionSupported() {
-		switch kind, _ := crypto.IsEncrypted(objInfo.UserDefined); kind {
-		case crypto.S3:
-			w.Header().Set(xhttp.AmzServerSideEncryption, xhttp.AmzEncryptionAES)
-		case crypto.SSEC:
-			w.Header().Set(xhttp.AmzServerSideEncryptionCustomerAlgorithm, r.Header.Get(xhttp.AmzServerSideEncryptionCustomerAlgorithm))
-			w.Header().Set(xhttp.AmzServerSideEncryptionCustomerKeyMD5, r.Header.Get(xhttp.AmzServerSideEncryptionCustomerKeyMD5))
-		}
-	}
-
-	// Set Parts Count Header
-	if opts.PartNumber > 0 && len(objInfo.Parts) > 0 {
-		setPartsCountHeaders(w, objInfo)
-	}
-
-	if err = setObjectHeaders(w, objInfo, nil, opts); err != nil {
-		writeWebErrorResponse(w, err)
-		return
-	}
-
-	// Add content disposition.
-	w.Header().Set(xhttp.ContentDisposition, fmt.Sprintf("attachment; filename=\"%s\"", safeDisplayName(path.Base(objInfo.Name))))
-
-	SetHeadGetRespHeaders(w, r.URL.Query())
-
-	httpWriter := ioutil.WriteOnClose(w)
-
-	// Write object content to response body
-	if _, err = io.Copy(httpWriter, gr); err != nil {
-		if !httpWriter.HasWritten() { // write error response only if no data or headers has been written to client yet
-			writeWebErrorResponse(w, err)
-		}
-		return
-	}
-
-	if err = httpWriter.Close(); err != nil {
-		if !httpWriter.HasWritten() { // write error response only if no data or headers has been written to client yet
-			writeWebErrorResponse(w, err)
-			return
-		}
-	}
-
-	reqParams := extractReqParams(r)
-	reqParams["accessKey"] = claims.GetAccessKey()
-
-	// Notify object accessed via a GET request.
-	sendEvent(eventArgs{
-		EventName:    event.ObjectAccessedGet,
-		BucketName:   bucket,
-		Object:       objInfo,
-		ReqParams:    reqParams,
-		RespElements: extractRespElements(w),
-		UserAgent:    r.UserAgent(),
-		Host:         handlers.GetSourceIP(r),
-	})
-}
-
 // DownloadZipArgs - Argument for downloading a bunch of files as a zip file.
 // JSON will look like:
 // '{"bucketname":"testbucket","prefix":"john/pics/","objects":["hawaii/","maldives/","sanjose.jpg"]}'
@@ -1802,224 +1326,6 @@ type DownloadZipArgs struct {
 	Objects    []string `json:"objects"`    // can be files or sub-directories
 	Prefix     string   `json:"prefix"`     // current directory in the browser-ui
 	BucketName string   `json:"bucketname"` // bucket name.
-}
-
-// Takes a list of objects and creates a zip file that sent as the response body.
-func (web *webAPIHandlers) DownloadZip(w http.ResponseWriter, r *http.Request) {
-	host := handlers.GetSourceIP(r)
-
-	claims, owner, authErr := webTokenAuthenticate(r.URL.Query().Get("token"))
-
-	ctx := newContext(r, w, "WebDownloadZip")
-	defer logger.AuditLog(ctx, w, r, claims.Map())
-
-	objectAPI := web.ObjectAPI()
-	if objectAPI == nil {
-		writeWebErrorResponse(w, errServerNotInitialized)
-		return
-	}
-
-	// Auth is done after reading the body to accommodate for anonymous requests
-	// when bucket policy is enabled.
-	var args DownloadZipArgs
-	tenKB := 10 * 1024 // To limit r.Body to take care of misbehaving anonymous client.
-	decodeErr := json.NewDecoder(io.LimitReader(r.Body, int64(tenKB))).Decode(&args)
-	if decodeErr != nil {
-		writeWebErrorResponse(w, decodeErr)
-		return
-	}
-
-	var getRetPerms []APIErrorCode
-	var legalHoldPerms []APIErrorCode
-
-	if authErr != nil {
-		if authErr == errNoAuthToken {
-			for _, object := range args.Objects {
-				// Check if anonymous (non-owner) has access to download objects.
-				if !globalPolicySys.IsAllowed(policy.Args{
-					Action:          policy.GetObjectAction,
-					BucketName:      args.BucketName,
-					ConditionValues: getConditionValues(r, "", "", nil),
-					IsOwner:         false,
-					ObjectName:      pathJoin(args.Prefix, object),
-				}) {
-					writeWebErrorResponse(w, errAuthentication)
-					return
-				}
-				retentionPerm := ErrAccessDenied
-				if globalPolicySys.IsAllowed(policy.Args{
-					Action:          policy.GetObjectRetentionAction,
-					BucketName:      args.BucketName,
-					ConditionValues: getConditionValues(r, "", "", nil),
-					IsOwner:         false,
-					ObjectName:      pathJoin(args.Prefix, object),
-				}) {
-					retentionPerm = ErrNone
-				}
-				getRetPerms = append(getRetPerms, retentionPerm)
-
-				legalHoldPerm := ErrAccessDenied
-				if globalPolicySys.IsAllowed(policy.Args{
-					Action:          policy.GetObjectLegalHoldAction,
-					BucketName:      args.BucketName,
-					ConditionValues: getConditionValues(r, "", "", nil),
-					IsOwner:         false,
-					ObjectName:      pathJoin(args.Prefix, object),
-				}) {
-					legalHoldPerm = ErrNone
-				}
-				legalHoldPerms = append(legalHoldPerms, legalHoldPerm)
-			}
-		} else {
-			writeWebErrorResponse(w, authErr)
-			return
-		}
-	}
-
-	// For authenticated users apply IAM policy.
-	if authErr == nil {
-		for _, object := range args.Objects {
-			if !globalIAMSys.IsAllowed(iampolicy.Args{
-				AccountName:     claims.AccessKey,
-				Action:          iampolicy.GetObjectAction,
-				BucketName:      args.BucketName,
-				ConditionValues: getConditionValues(r, "", claims.AccessKey, claims.Map()),
-				IsOwner:         owner,
-				ObjectName:      pathJoin(args.Prefix, object),
-				Claims:          claims.Map(),
-			}) {
-				writeWebErrorResponse(w, errAuthentication)
-				return
-			}
-			retentionPerm := ErrAccessDenied
-			if globalIAMSys.IsAllowed(iampolicy.Args{
-				AccountName:     claims.AccessKey,
-				Action:          iampolicy.GetObjectRetentionAction,
-				BucketName:      args.BucketName,
-				ConditionValues: getConditionValues(r, "", claims.AccessKey, claims.Map()),
-				IsOwner:         owner,
-				ObjectName:      pathJoin(args.Prefix, object),
-				Claims:          claims.Map(),
-			}) {
-				retentionPerm = ErrNone
-			}
-			getRetPerms = append(getRetPerms, retentionPerm)
-
-			legalHoldPerm := ErrAccessDenied
-			if globalIAMSys.IsAllowed(iampolicy.Args{
-				AccountName:     claims.AccessKey,
-				Action:          iampolicy.GetObjectLegalHoldAction,
-				BucketName:      args.BucketName,
-				ConditionValues: getConditionValues(r, "", claims.AccessKey, claims.Map()),
-				IsOwner:         owner,
-				ObjectName:      pathJoin(args.Prefix, object),
-				Claims:          claims.Map(),
-			}) {
-				legalHoldPerm = ErrNone
-			}
-			legalHoldPerms = append(legalHoldPerms, legalHoldPerm)
-		}
-	}
-
-	// Check if bucket is a reserved bucket name or invalid.
-	if isReservedOrInvalidBucket(args.BucketName, false) {
-		writeWebErrorResponse(w, errInvalidBucketName)
-		return
-	}
-
-	getObjectNInfo := objectAPI.GetObjectNInfo
-	if web.CacheAPI() != nil {
-		getObjectNInfo = web.CacheAPI().GetObjectNInfo
-	}
-
-	archive := zip.NewWriter(w)
-	defer func() { _ = archive.Close() }()
-
-	reqParams := extractReqParams(r)
-	reqParams["accessKey"] = claims.GetAccessKey()
-	respElements := extractRespElements(w)
-
-	for i, object := range args.Objects {
-		if contextCanceled(ctx) {
-			return
-		}
-		// Writes compressed object file to the response.
-		zipit := func(objectName string) error {
-			var opts ObjectOptions
-			gr, err := getObjectNInfo(ctx, args.BucketName, objectName, nil, r.Header, readLock, opts)
-			if err != nil {
-				return err
-			}
-			defer func() { _ = gr.Close() }()
-
-			info := gr.ObjInfo
-			// Filter object lock metadata if permission does not permit
-			info.UserDefined = objectlock.FilterObjectLockMetadata(info.UserDefined, getRetPerms[i] != ErrNone, legalHoldPerms[i] != ErrNone)
-			// For reporting, set the file size to the uncompressed size.
-			info.Size, err = info.GetActualSize()
-			if err != nil {
-				return err
-			}
-			header := &zip.FileHeader{
-				Name:               strings.TrimPrefix(objectName, args.Prefix),
-				Method:             zip.Deflate,
-				Flags:              1 << 11,
-				Modified:           info.ModTime,
-				UncompressedSize64: uint64(info.Size),
-			}
-			if info.Size < 20 || hasStringSuffixInSlice(info.Name, standardExcludeCompressExtensions) || hasPattern(standardExcludeCompressContentTypes, info.ContentType) {
-				// We strictly disable compression for standard extensions/content-types.
-				header.Method = zip.Store
-			}
-			writer, err := archive.CreateHeader(header)
-			if err != nil {
-				return err
-			}
-
-			// Write object content to response body
-			if _, err = io.Copy(writer, gr); err != nil {
-				return err
-			}
-
-			// Notify object accessed via a GET request.
-			sendEvent(eventArgs{
-				EventName:    event.ObjectAccessedGet,
-				BucketName:   args.BucketName,
-				Object:       info,
-				ReqParams:    reqParams,
-				RespElements: respElements,
-				UserAgent:    r.UserAgent(),
-				Host:         host,
-			})
-
-			return nil
-		}
-
-		if !HasSuffix(object, SlashSeparator) {
-			// If not a directory, compress the file and write it to response.
-			err := zipit(pathJoin(args.Prefix, object))
-			if err != nil {
-				logger.LogIf(ctx, err)
-				return
-			}
-			continue
-		}
-
-		objInfoCh := make(chan ObjectInfo)
-
-		// Walk through all objects
-		if err := objectAPI.Walk(ctx, args.BucketName, pathJoin(args.Prefix, object), objInfoCh, ObjectOptions{}); err != nil {
-			logger.LogIf(ctx, err)
-			continue
-		}
-
-		for obj := range objInfoCh {
-			if err := zipit(obj.Name); err != nil {
-				logger.LogIf(ctx, err)
-				continue
-			}
-		}
-	}
 }
 
 // GetBucketPolicyArgs - get bucket policy args.
@@ -2453,7 +1759,7 @@ func presignedGet(host, bucket, object string, expiry int64, creds auth.Credenti
 	query.Set(xhttp.AmzCredential, credential)
 	query.Set(xhttp.AmzDate, dateStr)
 	query.Set(xhttp.AmzExpires, expiryStr)
-	query.Set(xhttp.ContentDisposition, fmt.Sprintf("attachment; filename=\"%s\"", safeDisplayName(object)))
+	query.Set("response-content-disposition", fmt.Sprintf("attachment; filename=\"%s\"", safeDisplayName(object)))
 	// Set session token if available.
 	if sessionToken != "" {
 		query.Set(xhttp.AmzSecurityToken, sessionToken)
@@ -2516,6 +1822,7 @@ func (web *webAPIHandlers) LoginSTS(r *http.Request, args *LoginSTSArgs, reply *
 	if err != nil {
 		return toJSONError(ctx, err)
 	}
+	filterReservedClaims(m)
 
 	// JWT has requested a custom claim with policy value set.
 	// This is a Obstor STS API specific value, this value should
@@ -2862,6 +2169,10 @@ func (web *webAPIHandlers) GetObjectChecksums(r *http.Request, args *GetObjectCh
 	}) {
 		return toJSONError(ctx, errAccessDenied, args.BucketName, args.ObjectName)
 	}
+	// Exclude internal buckets from console checksum requests.
+	if isReservedOrInvalidBucket(args.BucketName, false) {
+		return toJSONError(ctx, errInvalidBucketName, args.BucketName)
+	}
 
 	gr, err := objectAPI.GetObjectNInfo(ctx, args.BucketName, args.ObjectName, nil, r.Header, readLock, ObjectOptions{})
 	if err != nil {
@@ -2982,6 +2293,15 @@ func presignedPut(host, bucket, object string, creds auth.Credentials, region st
 }
 
 // IAM admin helpers
+func webNotifyPeers(ctx context.Context, errs []NotificationPeerErr) {
+	for _, nerr := range errs {
+		if nerr.Err != nil {
+			logger.GetReqInfo(ctx).SetTags("peerAddress", nerr.Host.String())
+			logger.LogIf(ctx, nerr.Err)
+		}
+	}
+}
+
 func webAdminAuth(r *http.Request, action iampolicy.AdminAction) (context.Context, error) {
 	claims, owner, authErr := webRequestAuthenticate(r)
 	if authErr != nil {
@@ -3097,16 +2417,20 @@ func (web *webAPIHandlers) SetCannedPolicy(r *http.Request, args *SetCannedPolic
 		return toJSONError(ctx, err)
 	}
 	passWebActivityGate(r)
-	if strings.TrimSpace(args.Name) == "" {
+	if strings.TrimSpace(args.Name) == "" || len(args.Policy) > maxBucketPolicySize {
 		return toJSONError(ctx, errInvalidArgument)
 	}
 	p, err := iampolicy.ParseConfig(bytes.NewReader([]byte(args.Policy)))
 	if err != nil {
 		return toJSONError(ctx, err)
 	}
+	if p.Version == "" {
+		return toJSONError(ctx, errInvalidArgument)
+	}
 	if err := globalIAMSys.SetPolicy(args.Name, *p); err != nil {
 		return toJSONError(ctx, err)
 	}
+	webNotifyPeers(ctx, globalNotificationSys.LoadPolicy(args.Name))
 	reply.UIVersion = Version
 	return nil
 }
@@ -3125,6 +2449,7 @@ func (web *webAPIHandlers) DeleteCannedPolicy(r *http.Request, args *DeleteCanne
 	if err := globalIAMSys.DeletePolicy(args.Name); err != nil {
 		return toJSONError(ctx, err)
 	}
+	webNotifyPeers(ctx, globalNotificationSys.DeletePolicy(args.Name))
 	reply.UIVersion = Version
 	return nil
 }
@@ -3209,10 +2534,23 @@ func (web *webAPIHandlers) AddIAMUser(r *http.Request, args *AddIAMUserArgs, rep
 	if isRootCredAccessKey(ak) {
 		return toJSONError(ctx, errAccessDenied)
 	}
+	claims, owner, _ := webRequestAuthenticate(r)
+	// Block self and parent secret resets by service accounts and sessions.
+	if caller, ok := globalIAMSys.GetUser(claims.AccessKey); ok && (caller.IsTemp() || caller.IsServiceAccount()) && (ak == caller.AccessKey || ak == caller.ParentUser) {
+		return toJSONError(ctx, errAccessDenied)
+	}
 	attach := strings.TrimSpace(args.Policy) != ""
 	if attach {
 		if _, err := webAdminAuth(r, iampolicy.AttachPolicyAdminAction); err != nil {
 			return toJSONError(ctx, err)
+		}
+		if !globalIAMSys.canGrantPolicies(iampolicy.Args{
+			AccountName:     claims.AccessKey,
+			ConditionValues: getConditionValues(r, "", claims.AccessKey, claims.Map()),
+			IsOwner:         owner,
+			Claims:          claims.Map(),
+		}, splitCSV(args.Policy)) {
+			return toJSONError(ctx, errAccessDenied)
 		}
 	}
 	// Put generated key in args for activity logs
@@ -3225,11 +2563,13 @@ func (web *webAPIHandlers) AddIAMUser(r *http.Request, args *AddIAMUserArgs, rep
 	}); err != nil {
 		return toJSONError(ctx, err)
 	}
+	webNotifyPeers(ctx, globalNotificationSys.LoadUser(ak, false))
 
 	if attach {
 		if err := globalIAMSys.PolicyDBSet(ak, args.Policy, false); err != nil {
 			return toJSONError(ctx, err)
 		}
+		webNotifyPeers(ctx, globalNotificationSys.LoadPolicyMapping(ak, false))
 	}
 
 	reply.AccessKey = ak
@@ -3253,6 +2593,7 @@ func (web *webAPIHandlers) RemoveIAMUser(r *http.Request, args *RemoveIAMUserArg
 	if err := globalIAMSys.DeleteUser(args.AccessKey); err != nil {
 		return toJSONError(ctx, err)
 	}
+	webNotifyPeers(ctx, globalNotificationSys.DeleteUser(args.AccessKey))
 	reply.UIVersion = Version
 	return nil
 }
@@ -3266,17 +2607,19 @@ type SetIAMUserStatusArgs struct {
 // Enable or disable a user
 func (web *webAPIHandlers) SetIAMUserStatus(r *http.Request, args *SetIAMUserStatusArgs, reply *WebGenericRep) error {
 	ctx := newWebContext(r, args, "WebSetIAMUserStatus")
-	if _, err := webAdminAuth(r, iampolicy.EnableUserAdminAction); err != nil {
+	// Check permission for the requested account state.
+	action, status := iampolicy.AdminAction(iampolicy.DisableUserAdminAction), madmin.AccountDisabled
+	if args.Enabled {
+		action, status = iampolicy.EnableUserAdminAction, madmin.AccountEnabled
+	}
+	if _, err := webAdminAuth(r, action); err != nil {
 		return toJSONError(ctx, err)
 	}
 	passWebActivityGate(r)
-	status := madmin.AccountDisabled
-	if args.Enabled {
-		status = madmin.AccountEnabled
-	}
 	if err := globalIAMSys.SetUserStatus(args.AccessKey, status); err != nil {
 		return toJSONError(ctx, err)
 	}
+	webNotifyPeers(ctx, globalNotificationSys.LoadUser(args.AccessKey, false))
 	reply.UIVersion = Version
 	return nil
 }
@@ -3294,9 +2637,19 @@ func (web *webAPIHandlers) SetIAMUserPolicy(r *http.Request, args *SetIAMUserPol
 		return toJSONError(ctx, err)
 	}
 	passWebActivityGate(r)
+	claims, owner, _ := webRequestAuthenticate(r)
+	if !globalIAMSys.canGrantPolicies(iampolicy.Args{
+		AccountName:     claims.AccessKey,
+		ConditionValues: getConditionValues(r, "", claims.AccessKey, claims.Map()),
+		IsOwner:         owner,
+		Claims:          claims.Map(),
+	}, splitCSV(args.Policies)) {
+		return toJSONError(ctx, errAccessDenied)
+	}
 	if err := globalIAMSys.PolicyDBSet(args.AccessKey, args.Policies, false); err != nil {
 		return toJSONError(ctx, err)
 	}
+	webNotifyPeers(ctx, globalNotificationSys.LoadPolicyMapping(args.AccessKey, false))
 	reply.UIVersion = Version
 	return nil
 }
@@ -3387,6 +2740,9 @@ func (web *webAPIHandlers) SetBucketPolicyDoc(r *http.Request, args *SetBucketPo
 
 	reply.UIVersion = Version
 
+	if len(args.Policy) > maxBucketPolicySize {
+		return toJSONError(ctx, errInvalidArgument)
+	}
 	trimmed := strings.TrimSpace(args.Policy)
 	if trimmed == "" || trimmed == "{}" {
 		return globalBucketMetadataSys.Update(args.BucketName, bucketPolicyConfig, nil)
@@ -3465,7 +2821,7 @@ func (web *webAPIHandlers) SetBucketToggles(r *http.Request, args *SetBucketTogg
 	}
 	if !globalIAMSys.IsAllowed(iampolicy.Args{
 		AccountName:     claims.AccessKey,
-		Action:          iampolicy.PutBucketTaggingAction,
+		Action:          iampolicy.ConfigUpdateAdminAction,
 		BucketName:      args.BucketName,
 		ConditionValues: getConditionValues(r, "", claims.AccessKey, claims.Map()),
 		IsOwner:         owner,

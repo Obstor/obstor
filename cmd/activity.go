@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -42,7 +43,6 @@ var activityAPIs = map[string]activityAPI{
 	"PostPolicyBucket":        {activityKindObject, "write", "s3"},
 	"CopyObject":              {activityKindObject, "write", "s3"},
 	"CompleteMultipartUpload": {activityKindObject, "write", "s3"},
-	"WebUpload":               {activityKindObject, "write", ""},
 	"RenameObject":            {activityKindObject, "write", ""},
 
 	"DeleteObject":          {activityKindObject, "delete", "s3"},
@@ -73,6 +73,7 @@ var activityAPIs = map[string]activityAPI{
 	"SetBucketVersioning":       {activityKindBucket, "bucket", ""},
 	"SetBucketQuota":            {activityKindBucket, "bucket", ""},
 	"SetBucketReplication":      {activityKindBucket, "bucket", ""},
+	"SetBucketCompression":      {activityKindBucket, "bucket", ""},
 	"SetBucketEncryption":       {activityKindBucket, "bucket", ""},
 	"SetBucketTags":             {activityKindBucket, "bucket", ""},
 
@@ -118,6 +119,7 @@ var webActivityMethods = map[string]bool{
 	"SetBucketVersioning":  true,
 	"SetBucketQuota":       true,
 	"SetBucketReplication": true,
+	"SetBucketCompression": true,
 	"SetBucketEncryption":  true,
 	"SetBucketTags":        true,
 	"SetCannedPolicy":      true,
@@ -221,9 +223,20 @@ type activityLog struct {
 	// Lock load, Flush and saved segment seqs
 	flushMu  sync.Mutex
 	segments []uint64
+
+	// Isolate admin events so object traffic cannot evict them
+	admin     *activityLog
+	keyPrefix string
 }
 
 func newActivityLog(node string, ringSize, queueSize int) *activityLog {
+	l := newActivityRing(node, ringSize, queueSize)
+	l.admin = newActivityRing(node, ringSize, queueSize)
+	l.admin.keyPrefix = "admin/"
+	return l
+}
+
+func newActivityRing(node string, ringSize, queueSize int) *activityLog {
 	return &activityLog{
 		node:  node,
 		ring:  make([]activityEvent, ringSize),
@@ -262,6 +275,15 @@ func (l *activityLog) submitPermitted(e activityEvent) {
 }
 
 func (l *activityLog) enqueue(e activityEvent) {
+	if k := activityAPIs[e.API].Kind; l.admin != nil && k != activityKindObject && k != activityKindBucket {
+		l.admin.enqueue(e)
+		return
+	}
+	// Drop oversized names to limit ring memory
+	if len(e.Bucket) > 255 || len(e.Object) > 4096 {
+		l.dropped.Add(1)
+		return
+	}
 	if e.Time.IsZero() {
 		e.Time = UTCNow()
 	}
@@ -269,7 +291,7 @@ func (l *activityLog) enqueue(e activityEvent) {
 		e.AuthorizationPrefix = activityParentPrefix(e.Object)
 		e.AuthorizationPrefixKnown = true
 	}
-	e.Object = truncateActivityObject(e.Object)
+	e.Object = strings.Clone(truncateActivityObject(e.Object))
 	select {
 	case l.queue <- e:
 	default:
@@ -307,6 +329,9 @@ func (l *activityLog) putRing(e activityEvent) {
 
 // Append events already queued
 func (l *activityLog) drain() {
+	if l.admin != nil {
+		l.admin.drain()
+	}
 	for n := len(l.queue); n > 0; n-- {
 		select {
 		case e := <-l.queue:
@@ -329,14 +354,18 @@ func (l *activityLog) run(ctx context.Context) {
 	}
 }
 
-// Ring copy, oldest first
+// Copy both rings, oldest first
 func (l *activityLog) snapshot() []activityEvent {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	out := make([]activityEvent, 0, l.size)
 	start := (l.next - l.size + len(l.ring)) % len(l.ring)
 	for i := 0; i < l.size; i++ {
 		out = append(out, l.ring[(start+i)%len(l.ring)])
+	}
+	l.mu.Unlock()
+	if l.admin != nil {
+		out = append(out, l.admin.snapshot()...)
+		slices.SortStableFunc(out, func(a, b activityEvent) int { return a.Time.Compare(b.Time) })
 	}
 	return out
 }
@@ -392,6 +421,11 @@ func (l *activityLog) query(f activityFilter) activityPage {
 		}
 	}
 	l.mu.Unlock()
+	if l.admin != nil {
+		ap := l.admin.query(f)
+		page.Events = append(page.Events, ap.Events...)
+		page.Dropped += ap.Dropped
+	}
 	sortActivityNewest(page.Events)
 	if len(page.Events) > f.Limit {
 		page.Events = page.Events[:f.Limit]

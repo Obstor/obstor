@@ -901,12 +901,19 @@ func (s *erasureSets) GetObjectInfo(ctx context.Context, bucket, object string, 
 
 // DeleteObject - deletes an object from the hashedSet based on the object name.
 func (s *erasureSets) DeleteObject(ctx context.Context, bucket string, object string, opts ObjectOptions) (objInfo ObjectInfo, err error) {
-	if !opts.Versioned && !opts.VersionSuspended || opts.VersionID != "" {
-		defer s.purgeStrays(ctx, bucket, object, opts.VersionID, s.setFor(bucket, object))
-	}
-	return located(ctx, s, bucket, object, opts.VersionID, func(set *erasureObjects) (ObjectInfo, error) {
+	objInfo, err = located(ctx, s, bucket, object, opts.VersionID, func(set *erasureObjects) (ObjectInfo, error) {
 		return set.DeleteObject(ctx, bucket, object, opts)
 	})
+	// Purge copies outside placement after confirming the object is gone.
+	if purgeAfterDelete(err) && (!opts.Versioned && !opts.VersionSuspended || opts.VersionID != "") {
+		s.purgeStrays(ctx, bucket, object, opts.VersionID, s.setFor(bucket, object))
+	}
+	return objInfo, err
+}
+
+// purgeAfterDelete checks for deletion or absence.
+func purgeAfterDelete(err error) bool {
+	return err == nil || isErrObjectNotFound(err) || isErrVersionNotFound(err)
 }
 
 // DeleteObjects deletes objects in batches and returns per-object errors.
@@ -952,13 +959,11 @@ func (s *erasureSets) DeleteObjects(ctx context.Context, bucket string, objects 
 	// Run each batch and store results in request order.
 	for _, objsGroup := range objSetMap {
 		set := s.setFor(bucket, objsGroup[0].object.ObjectName)
-		for _, obj := range objsGroup {
-			if !opts.Versioned && !opts.VersionSuspended || obj.object.VersionID != "" {
-				defer s.purgeStrays(ctx, bucket, obj.object.ObjectName, obj.object.VersionID, set)
-			}
-		}
 		dobjects, errs := set.DeleteObjects(ctx, bucket, toNames(objsGroup), opts)
 		for i, obj := range objsGroup {
+			if purgeAfterDelete(errs[i]) && (!opts.Versioned && !opts.VersionSuspended || obj.object.VersionID != "") {
+				s.purgeStrays(ctx, bucket, obj.object.ObjectName, obj.object.VersionID, set)
+			}
 			delErrs[obj.origIndex] = errs[i]
 			delObjects[obj.origIndex] = dobjects[i]
 			if errs[i] == nil {

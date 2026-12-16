@@ -1023,6 +1023,13 @@ func (fs *FSObjects) PutObject(ctx context.Context, bucket string, object string
 		return objInfo, err
 	}
 	defer lk.Unlock()
+
+	if opts.NoOverwrite {
+		_, err := fs.getObjectInfo(ctx, bucket, object)
+		if err = checkNoOverwrite(toObjectErr(err, bucket, object)); err != nil {
+			return objInfo, err
+		}
+	}
 	defer ObjectPathUpdated(path.Join(bucket, object))
 
 	atomic.AddInt64(&fs.activeIOCount, 1)
@@ -1125,6 +1132,11 @@ func (fs *FSObjects) putObject(ctx context.Context, bucket string, object string
 		return ObjectInfo{}, toObjectErr(err, bucket, object)
 	}
 	fsMeta.Meta["etag"] = r.MD5CurrentHexString()
+	if opts.TrailingChecksum != nil {
+		if v := opts.TrailingChecksum(); v != "" {
+			fsMeta.Meta[checksumMetaKey] = v
+		}
+	}
 
 	// Should return IncompleteBody{} error when reader has fewer
 	// bytes than specified in request header.
@@ -1201,6 +1213,16 @@ func (fs *FSObjects) DeleteObject(ctx context.Context, bucket, object string, op
 
 	if err = checkDelObjArgs(ctx, bucket, object); err != nil {
 		return objInfo, err
+	}
+
+	if !opts.OlderThan.IsZero() {
+		oi, err := fs.getObjectInfo(ctx, bucket, object)
+		if err != nil {
+			return objInfo, toObjectErr(err, bucket, object)
+		}
+		if !oi.ModTime.Before(opts.OlderThan) {
+			return objInfo, PreConditionFailed{}
+		}
 	}
 
 	defer ObjectPathUpdated(path.Join(bucket, object))

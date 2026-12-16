@@ -4,22 +4,21 @@ ARG TARGETARCH
 
 LABEL maintainer="PGG Inc <oss@pgg.net>"
 
-RUN apk add --no-cache curl ca-certificates su-exec
+RUN apk add --no-cache curl ca-certificates su-exec && \
+    addgroup -S -g 1000 obstor && adduser -S -u 1000 -G obstor -h /home/obstor obstor
 
 COPY dockerscripts/docker-entrypoint.sh /usr/bin/
 COPY obstor /usr/bin/
 
-ENV OBSTOR_UPDATE=off \
-    OBSTOR_ACCESS_KEY_FILE=access_key \
-    OBSTOR_SECRET_KEY_FILE=secret_key \
-    OBSTOR_ROOT_USER_FILE=access_key \
-    OBSTOR_ROOT_PASSWORD_FILE=secret_key \
-    OBSTOR_KMS_SECRET_KEY_FILE=kms_master_key
+ENV OBSTOR_UPDATE=off
 
 RUN chmod +x /usr/bin/obstor && \
     chmod +x /usr/bin/docker-entrypoint.sh
 
 EXPOSE 9000
+
+RUN mkdir -p /data && chown obstor:obstor /data
+USER obstor
 
 ENTRYPOINT ["/usr/bin/docker-entrypoint.sh"]
 

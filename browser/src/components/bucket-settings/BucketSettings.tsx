@@ -13,6 +13,7 @@ import {
 } from "@/lib/bucket-config";
 import { Card } from "../Card";
 import { useDirty } from "../LeaveGuard";
+import { CompressionPanel } from "./CompressionPanel";
 import { EncryptionPanel } from "./EncryptionPanel";
 import { FeaturesPanel } from "./FeaturesPanel";
 import { LockingPanel } from "./LockingPanel";
@@ -121,6 +122,14 @@ function SettingsForm({ bucket, load }: { bucket: string; load: BucketConfigLoad
             reason={reason("replication")}
             clusterDefault={context.features?.replicationDefault ?? "off"}
             regions={context.features?.regions ?? 1}
+          />
+        </Card>
+        <Card title="Compression" icon="icon-[tabler--file-zip]">
+          <CompressionPanel
+            config={draft}
+            onChange={edit}
+            reason={reason("compression")}
+            serverDefault={context.features?.compressionDefault ?? "off"}
           />
         </Card>
         <Card title="Encryption" icon="icon-[tabler--shield-lock]">

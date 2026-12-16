@@ -99,6 +99,12 @@ var rejectedAPIs = []rejectedAPI{
 		path:    "/{object:.+}",
 	},
 	{
+		api:     "attributes",
+		methods: []string{http.MethodGet, http.MethodHead},
+		queries: []string{"attributes", ""},
+		path:    "/{object:.+}",
+	},
+	{
 		api:     "acl",
 		methods: []string{http.MethodDelete},
 		queries: []string{"acl", ""},
@@ -457,6 +463,6 @@ func CorsHandler(handler http.Handler) http.Handler {
 		},
 		AllowedHeaders:   commonS3Headers,
 		ExposedHeaders:   commonS3Headers,
-		AllowCredentials: true,
+		AllowCredentials: false,
 	}).Handler(handler)
 }

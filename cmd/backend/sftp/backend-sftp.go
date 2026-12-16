@@ -18,6 +18,7 @@ package sftp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -239,6 +240,9 @@ func sftpToObjectErr(ctx context.Context, err error, params ...string) error {
 	if err == nil {
 		return nil
 	}
+	if errors.Is(err, errRemoteSymlink) {
+		err = os.ErrNotExist
+	}
 	bucket := ""
 	object := ""
 	uploadID := ""
@@ -280,8 +284,43 @@ func sftpIsValidBucketName(bucket string) bool {
 	return s3utils.CheckValidBucketNameStrict(bucket) == nil
 }
 
+// errRemoteSymlink indicates a symlink in a remote SFTP path.
+var errRemoteSymlink = errors.New("path crosses a symlink on the SFTP host")
+
+// refuseSymlinks rejects symlinks in remote bucket paths.
+// TODO: Cache Lstat results if round trips are costly.
+func (n *sftpObjects) refuseSymlinks(elems ...string) error {
+	p := n.sftpPathJoin()
+	for _, part := range strings.Split(path.Join(elems...), sftpSeparator) {
+		if part == "" || part == "." {
+			continue
+		}
+		p = path.Join(p, part)
+		fi, err := n.clnt.Lstat(p)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return errRemoteSymlink
+		}
+	}
+	return nil
+}
+
 func (n *sftpObjects) sftpPathJoin(args ...string) string {
-	return obstor.PathJoin(append([]string{n.subPath, sftpSeparator}, args...)...)
+	parts := []string{n.subPath, sftpSeparator}
+	for _, arg := range args {
+		// Clean each argument to confine objects to their bucket.
+		clean := path.Clean(sftpSeparator + arg)
+		if strings.HasSuffix(arg, sftpSeparator) && clean != sftpSeparator {
+			clean += sftpSeparator
+		}
+		parts = append(parts, clean)
+	}
+	return obstor.PathJoin(parts...)
 }
 
 func (n *sftpObjects) Shutdown(ctx context.Context) error {
@@ -315,6 +354,9 @@ func (n *sftpObjects) MakeBucketWithLocation(ctx context.Context, bucket string,
 }
 
 func (n *sftpObjects) GetBucketInfo(ctx context.Context, bucket string) (bi obstor.BucketInfo, err error) {
+	if err = n.refuseSymlinks(bucket); err != nil {
+		return bi, sftpToObjectErr(ctx, err, bucket)
+	}
 	fi, err := n.clnt.Stat(n.sftpPathJoin(bucket))
 	if err != nil {
 		return bi, sftpToObjectErr(ctx, err, bucket)
@@ -392,7 +434,11 @@ func (n *sftpObjects) isLeaf(bucket, leafPath string) bool {
 
 func (n *sftpObjects) listDirFactory() obstor.ListDirFunc {
 	listDir := func(bucket, prefixDir, prefixEntry string) (emptyDir bool, entries []string, delayIsLeaf bool) {
-		fis, err := n.clnt.ReadDir(n.sftpPathJoin(bucket, prefixDir))
+		err := n.refuseSymlinks(bucket, prefixDir)
+		var fis []os.FileInfo
+		if err == nil {
+			fis, err = n.clnt.ReadDir(n.sftpPathJoin(bucket, prefixDir))
+		}
 		if err != nil {
 			if os.IsNotExist(err) {
 				err = nil
@@ -404,6 +450,9 @@ func (n *sftpObjects) listDirFactory() obstor.ListDirFunc {
 			return true, nil, false
 		}
 		for _, fi := range fis {
+			if fi.Mode()&os.ModeSymlink != 0 {
+				continue
+			}
 			if fi.IsDir() {
 				entries = append(entries, fi.Name()+sftpSeparator)
 			} else {
@@ -473,9 +522,12 @@ func fileInfoToObjectInfo(bucket string, entry string, fi os.FileInfo) obstor.Ob
 }
 
 func (n *sftpObjects) populateDirectoryListing(filePath string, fileInfos map[string]os.FileInfo) (os.FileInfo, error) {
-	dirStat, err := n.clnt.Stat(filePath)
+	dirStat, err := n.clnt.Lstat(filePath)
 	if err != nil {
 		return nil, err
+	}
+	if dirStat.Mode()&os.ModeSymlink != 0 {
+		return nil, errRemoteSymlink
 	}
 
 	key := path.Clean(filePath)
@@ -551,6 +603,9 @@ func isNotEmpty(err error) bool {
 }
 
 func (n *sftpObjects) DeleteObject(ctx context.Context, bucket, object string, opts obstor.ObjectOptions) (obstor.ObjectInfo, error) {
+	if err := n.refuseSymlinks(bucket, object); err != nil {
+		return obstor.ObjectInfo{}, sftpToObjectErr(ctx, err, bucket, object)
+	}
 	err := sftpToObjectErr(ctx, n.deleteObject(n.sftpPathJoin(bucket), n.sftpPathJoin(bucket, object)), bucket, object)
 	return obstor.ObjectInfo{
 		Bucket: bucket,
@@ -607,6 +662,9 @@ func (n *sftpObjects) CopyObject(ctx context.Context, srcBucket, srcObject, dstB
 }
 
 func (n *sftpObjects) getObject(ctx context.Context, bucket, key string, startOffset, length int64, writer io.Writer, etag string, opts obstor.ObjectOptions) error {
+	if err := n.refuseSymlinks(bucket, key); err != nil {
+		return sftpToObjectErr(ctx, err, bucket, key)
+	}
 	if _, err := n.clnt.Stat(n.sftpPathJoin(bucket)); err != nil {
 		return sftpToObjectErr(ctx, err, bucket)
 	}
@@ -641,6 +699,9 @@ func (n *sftpObjects) isObjectDir(ctx context.Context, bucket, object string) bo
 
 // GetObjectInfo reads object info and replies back ObjectInfo.
 func (n *sftpObjects) GetObjectInfo(ctx context.Context, bucket, object string, opts obstor.ObjectOptions) (objInfo obstor.ObjectInfo, err error) {
+	if err = n.refuseSymlinks(bucket, object); err != nil {
+		return objInfo, sftpToObjectErr(ctx, err, bucket, object)
+	}
 	_, err = n.clnt.Stat(n.sftpPathJoin(bucket))
 	if err != nil {
 		return objInfo, sftpToObjectErr(ctx, err, bucket)
@@ -663,6 +724,9 @@ func (n *sftpObjects) GetObjectInfo(ctx context.Context, bucket, object string, 
 }
 
 func (n *sftpObjects) PutObject(ctx context.Context, bucket string, object string, r *obstor.PutObjReader, opts obstor.ObjectOptions) (objInfo obstor.ObjectInfo, err error) {
+	if err = n.refuseSymlinks(bucket, object); err != nil {
+		return objInfo, sftpToObjectErr(ctx, err, bucket, object)
+	}
 	_, err = n.clnt.Stat(n.sftpPathJoin(bucket))
 	if err != nil {
 		return objInfo, sftpToObjectErr(ctx, err, bucket)
@@ -673,7 +737,6 @@ func (n *sftpObjects) PutObject(ctx context.Context, bucket string, object strin
 	// If it's a directory create a prefix.
 	if strings.HasSuffix(object, sftpSeparator) && r.Size() == 0 {
 		if err = n.clnt.MkdirAll(name); err != nil {
-			_ = n.deleteObject(n.sftpPathJoin(bucket), name)
 			return objInfo, sftpToObjectErr(ctx, err, bucket, object)
 		}
 	} else {
@@ -692,13 +755,18 @@ func (n *sftpObjects) PutObject(ctx context.Context, bucket string, object strin
 		dir := path.Dir(name)
 		if dir != "" {
 			if err = n.clnt.MkdirAll(dir); err != nil {
-				_ = n.deleteObject(n.sftpPathJoin(bucket), dir)
+				// Keep existing objects intact when parent directory creation fails.
 				return objInfo, sftpToObjectErr(ctx, err, bucket, object)
 			}
 		}
 
-		// SFTP Rename overwrites by default (POSIX semantics).
-		if err = n.clnt.Rename(tmpname, name); err != nil {
+		// Use PosixRename to replace an existing target on OpenSSH servers.
+		if err = n.clnt.PosixRename(tmpname, name); err != nil {
+			// Remove the target before retrying with plain Rename.
+			_ = n.clnt.Remove(name)
+			err = n.clnt.Rename(tmpname, name)
+		}
+		if err != nil {
 			return objInfo, sftpToObjectErr(ctx, err, bucket, object)
 		}
 	}

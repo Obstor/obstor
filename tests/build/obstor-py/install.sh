@@ -23,6 +23,6 @@ source_dir="$(mktemp -d)"
 trap 'rm -rf "$source_dir"' EXIT
 checkout_sdk obstor-py "$source_dir/sdk" "${OBSTOR_PY_REF:-$(saved_sdk_ref "$build_dir")}"
 python3 -m pip install --break-system-packages --no-cache-dir \
-    'faker==37.1.0' "$source_dir/sdk"
+    'faker==40.69.0' "$source_dir/sdk"
 cp "$source_dir/sdk/tests/functional/tests.py" "$TESTS_RUN_CORE_DIR/obstor-py/tests.py"
 python3 -c 'import obstor, faker'

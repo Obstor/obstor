@@ -244,7 +244,7 @@ func validateConfig(s config.Config, setDriveCounts []int) error {
 	// Enable env values to validate KMS.
 	defer env.SetEnvOn()
 
-	if _, err := config.LookupCreds(s[config.CredentialsSubSys][config.Default]); err != nil {
+	if err := config.CheckValidKeys(config.CredentialsSubSys, s[config.CredentialsSubSys][config.Default], config.DefaultCredentialKVS); err != nil {
 		return err
 	}
 
@@ -340,13 +340,6 @@ func lookupConfigs(s config.Config, setDriveCounts []int) {
 	ctx := GlobalContext
 
 	var err error
-	if !globalActiveCred.IsValid() {
-		// Env doesn't seem to be set, we fallback to lookup creds from the config.
-		globalActiveCred, err = config.LookupCreds(s[config.CredentialsSubSys][config.Default])
-		if err != nil {
-			logger.LogIf(ctx, fmt.Errorf("invalid credentials configuration: %w", err))
-		}
-	}
 
 	if dnsURL, dnsUser, dnsPass, ok := env.LookupEnv(config.EnvDNSWebhook); ok {
 		globalDNSConfig, err = dns.NewOperatorDNS(dnsURL,

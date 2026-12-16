@@ -67,7 +67,7 @@ func (web *webAPIHandlers) ListActivity(r *http.Request, args *ListActivityArgs,
 			reply.Events = append(reply.Events, v.mask(e))
 		}
 	}
-	reply.Next = res.Next
+	reply.Next = v.maskCursor(res.Next)
 	reply.Partial = res.Partial
 	reply.MissingNodes = res.MissingNodes
 	if v.settings {

@@ -181,3 +181,63 @@ printf '%s\000' "$@" > "$ENTRYPOINT_TEST_BACKEND"
 		})
 	}
 }
+
+// Root startup hands data directories to obstor and restarts.
+func TestEntrypointDropsRoot(t *testing.T) {
+	if _, err := os.Stat("/bin/sh"); err != nil {
+		t.Skipf("/bin/sh is unavailable: %v", err)
+	}
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	data := filepath.Join(dir, "data")
+	for _, d := range []string{bin, data} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	log := filepath.Join(dir, "calls")
+	for name, body := range map[string]string{
+		"id":      "echo 0",
+		"stat":    "echo root",
+		"chown":   `echo "chown $*" >> "$CALLS"`,
+		"su-exec": `echo "su-exec $*" >> "$CALLS"`,
+		"obstor":  `echo "obstor ran as root" >> "$CALLS"`,
+		"node":    `echo "node ran as root" >> "$CALLS"`,
+	} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entrypoint, err := filepath.Abs("docker-entrypoint.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("/bin/sh", entrypoint, "server", data)
+	cmd.Env = []string{"PATH=" + bin + ":/usr/bin:/bin", "CALLS=" + log}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("entrypoint failed: %v\n%s", err, out)
+	}
+	got, _ := os.ReadFile(log)
+	want := "chown -R obstor:obstor " + data + "\nsu-exec obstor:obstor " + entrypoint + " obstor server " + data + "\n"
+	if string(got) != want {
+		t.Fatalf("calls = %q, want %q", got, want)
+	}
+}
+
+// Docker images default to running as the obstor user.
+func TestDockerfilesRunAsObstorUser(t *testing.T) {
+	for _, name := range []string{"Dockerfile", "Dockerfile.cicd", "Dockerfile.dev", "Dockerfile.release"} {
+		data, err := os.ReadFile(filepath.Join("..", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := string(data)
+		user, entry := strings.LastIndex(s, "\nUSER obstor\n"), strings.LastIndex(s, "\nENTRYPOINT ")
+		if user < 0 || entry < user {
+			t.Errorf("%s: no USER obstor before ENTRYPOINT", name)
+		}
+		if strings.Contains(s[max(user, 0):], "\nUSER root") {
+			t.Errorf("%s: switches back to root", name)
+		}
+	}
+}

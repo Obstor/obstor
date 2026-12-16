@@ -18,6 +18,7 @@ package cmd
 
 import (
 	"errors"
+	"net"
 	"sort"
 	"sync"
 	"time"
@@ -66,6 +67,36 @@ func (t *ldapSTSThrottle) allow(ip, user string) bool {
 	ipOK := t.allowKeyLocked(t.perIP, ip, now)
 	userOK := t.allowKeyLocked(t.perUser, user, now)
 	return ipOK && userOK
+}
+
+// Track failed console login attempts.
+var globalWebLoginThrottle = newLDAPSTSThrottle()
+
+// Check account and nonlocal IP limits.
+func (t *ldapSTSThrottle) loginBlocked(ip, user string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := UTCNow()
+	if e, ok := t.perUser[user]; ok && e.lim.TokensAt(now) < 1 {
+		return true
+	}
+	if parsed := net.ParseIP(ip); parsed == nil || !parsed.IsLoopback() {
+		if e, ok := t.perIP[ip]; ok && e.lim.TokensAt(now) < 1 {
+			return true
+		}
+	}
+	return false
+}
+
+// Count failure against both account and IP.
+func (t *ldapSTSThrottle) loginFailed(ip, user string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := UTCNow()
+	t.allowKeyLocked(t.perUser, user, now)
+	if parsed := net.ParseIP(ip); parsed == nil || !parsed.IsLoopback() {
+		t.allowKeyLocked(t.perIP, ip, now)
+	}
 }
 
 func (t *ldapSTSThrottle) allowKeyLocked(m map[string]*throttleEntry, key string, now time.Time) bool {

@@ -50,6 +50,7 @@ const (
 )
 
 //go:generate msgp -file $GOFILE -unexported
+//msgp:limit arrays:131072 maps:131072
 
 // metacache contains a tracked cache entry.
 type metacache struct {

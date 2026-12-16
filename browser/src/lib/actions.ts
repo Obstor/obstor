@@ -110,6 +110,7 @@ async function rpcUnauthed(method: string, params: Record<string, unknown>): Pro
 
 export async function logoutAction() {
   const cookieStore = await cookies();
+  await rpc("Logout", {}).catch(() => {});
   cookieStore.delete("obstor_token");
   redirect("/login");
 }

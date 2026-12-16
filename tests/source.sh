@@ -23,9 +23,9 @@ export WGET="wget --quiet --no-check-certificate"
 export WGET="wget --quiet --no-check-certificate"
 
 ## Software versions
-export GO_VERSION="1.27.3"
-export GRADLE_VERSION="9.8.2"
-export PNPM_VERSION="12.16.1"
+export GO_VERSION="1.27.5"
+export GRADLE_VERSION="9.9.4"
+export PNPM_VERSION="12.29.0"
 export GRADLE_INSTALL_PATH="/opt/gradle"
 export GO_INSTALL_PATH="/usr/local"
 

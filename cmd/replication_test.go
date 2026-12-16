@@ -258,3 +258,106 @@ func TestReplicaPlacement(t *testing.T) {
 		}
 	}
 }
+
+// Keep spare replicas until all target copies pass verification.
+func TestRebalanceKeepsSourcesUntilVerified(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	globalReplicationPolicy = placement.Policy{Regions: 1, Nodes: 3}
+	defer func() {
+		globalReplicationPolicy = placement.Policy{}
+		atomic.StoreUint32(&replicasInUse, 0)
+	}()
+	atomic.StoreUint32(&replicasInUse, 1)
+
+	obj, disks, err := prepareErasure16(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer obj.Shutdown(context.Background())
+	defer removeRoots(disks)
+	defer setObjectLayer(newObjectLayerFn())
+	setObjectLayer(obj)
+	pool := obj.(*erasureServerPools).serverPools[0]
+
+	const bucket = "bucket1"
+	if err = obj.MakeBucketWithLocation(ctx, bucket, BucketOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	big := bytes.Repeat([]byte("b"), 3*humanize.MiByte)
+	stray := ""
+	// setup stores an object and moves one copy outside its placement.
+	setup := func(name string) (target string) {
+		t.Helper()
+		if _, err := obj.PutObject(ctx, bucket, name, mustGetPutObjReader(t, bytes.NewReader(big), int64(len(big)), "", ""), ObjectOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		h := holders(disks, bucket, name)
+		held := map[string]bool{}
+		for _, d := range h {
+			held[d] = true
+		}
+		for _, d := range disks {
+			if !held[d] {
+				stray = d
+				break
+			}
+		}
+		if err := os.Rename(filepath.Join(h[0], bucket, name), filepath.Join(stray, bucket, name)); err != nil {
+			t.Fatal(err)
+		}
+		return h[0]
+	}
+	has := func(root, name string) bool {
+		_, err := os.Stat(filepath.Join(root, bucket, name, xlStorageFormatFile))
+		return err == nil
+	}
+
+	// Keep spare copies when quorum succeeds with a target offline.
+	target := setup("offline")
+	set := pool.getHashedSet("offline")
+	realDisks := set.getDisks
+	set.getDisks = func() []StorageAPI {
+		ds := append([]StorageAPI(nil), realDisks()...)
+		for i, d := range ds {
+			if d != nil && d.Endpoint().Path == target {
+				ds[i] = nil
+			}
+		}
+		return ds
+	}
+	if err := pool.rebalanceVersion(ctx, bucket, "offline", ""); err == nil {
+		t.Fatal("rebalance with a target offline reported success")
+	}
+	set.getDisks = realDisks
+	if !has(stray, "offline") {
+		t.Fatal("copy outside the placement was deleted before its replacement was written")
+	}
+	if err := pool.rebalanceVersion(ctx, bucket, "offline", ""); err != nil {
+		t.Fatal(err)
+	}
+	if has(stray, "offline") || !has(target, "offline") {
+		t.Fatal("rebalance with all disks online did not finish the move")
+	}
+
+	// Keep spare copies when all sources fail bitrot checks.
+	target = setup("corrupt")
+	for _, d := range holders(disks, bucket, "corrupt") {
+		parts, _ := filepath.Glob(filepath.Join(d, bucket, "corrupt", "*", "part.1"))
+		for _, p := range parts {
+			f, err := os.OpenFile(p, os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.WriteAt([]byte("garbage!"), 4096)
+			f.Close()
+		}
+	}
+	if err := pool.rebalanceVersion(ctx, bucket, "corrupt", ""); err == nil {
+		t.Fatal("rebalance from corrupt sources reported success")
+	}
+	if has(target, "corrupt") || !has(stray, "corrupt") {
+		t.Fatal("a corrupt copy was put in place or the stray copy was deleted")
+	}
+}

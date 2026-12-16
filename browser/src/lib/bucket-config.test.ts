@@ -181,6 +181,7 @@ const parsed = parseBucketConfig(
     encryption: true,
     tags: [{ key: "team", value: "a" }],
     replication: "",
+    compression: "zstd",
   },
   "writeonly",
   { s3Enabled: false, sftpEnabled: true },
@@ -196,6 +197,7 @@ assert.deepEqual(parsed.config, {
   tags: [{ key: "team", value: "a" }],
   s3Enabled: false,
   sftpEnabled: true,
+  compression: "zstd",
 });
 assert.deepEqual(parsed.readable, ALL_READABLE);
 const hidden = parseBucketConfig(
@@ -206,6 +208,7 @@ const hidden = parseBucketConfig(
     encryption: null,
     tags: null,
     replication: null,
+    compression: null,
   },
   null,
   null,
@@ -226,6 +229,8 @@ const fsMode = {
   replication: false,
   replicationDefault: "off",
   regions: 1,
+  compression: true,
+  compressionDefault: "off",
 };
 const erasure = {
   ...fsMode,
@@ -234,7 +239,7 @@ const erasure = {
   encryption: true,
   replication: true,
 };
-const backend = { ...fsMode, quota: false, tags: false, backend: true };
+const backend = { ...fsMode, quota: false, tags: false, backend: true, compression: false };
 const ctx = (over: object = {}) => ({
   features: fsMode,
   readable: ALL_READABLE,
@@ -473,3 +478,11 @@ assert.deepEqual(configChanges(replBase, { ...replBase, replication: "regions:2"
 assert.ok("error" in configChanges(replBase, { ...replBase, replication: "regions:" }));
 assert.ok("error" in configChanges(replBase, { ...replBase, replication: "nodes:33" }));
 assert.ok(replicationValid("off") && replicationValid("") && !replicationValid("zones:2"));
+assert.equal(
+  controlReason("compression", ctx({ features: backend })),
+  "Not available in backend mode.",
+);
+assert.equal(controlReason("compression", ctx({ features: fsMode })), null);
+assert.deepEqual(configChanges(replBase, { ...replBase, compression: "zstd" }), {
+  changes: [{ label: "Compression", rpc: "SetBucketCompression", params: { compression: "zstd" } }],
+});

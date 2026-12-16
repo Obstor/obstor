@@ -273,3 +273,36 @@ func TestGetContentSha256Cksum(t *testing.T) {
 		}
 	}
 }
+
+func TestExtractSignedHeadersRejectsUnsigned(t *testing.T) {
+	newReq := func() *http.Request {
+		r, err := http.NewRequest(http.MethodPut, "http://demo.obstor.net:9000/bucket/object", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+
+	r := newReq()
+	r.Header.Set(xhttp.AmzCopySource, "/secret-bucket/secret-object")
+	if _, errCode := extractSignedHeaders([]string{"host"}, r); errCode != ErrUnsignedHeaders {
+		t.Fatalf("unsigned x-amz-copy-source: expected %d, got %d", ErrUnsignedHeaders, errCode)
+	}
+	if _, errCode := extractSignedHeaders([]string{"host", "x-amz-copy-source"}, r); errCode != ErrNone {
+		t.Fatalf("signed x-amz-copy-source: expected %d, got %d", ErrNone, errCode)
+	}
+
+	r = newReq()
+	r.Header.Set(xhttp.ObstorForceDelete, "true")
+	if _, errCode := extractSignedHeaders([]string{"host"}, r); errCode != ErrUnsignedHeaders {
+		t.Fatalf("unsigned x-obstor-force-delete: expected %d, got %d", ErrUnsignedHeaders, errCode)
+	}
+
+	r = newReq()
+	r.Header.Set(xhttp.AmzContentSha256, unsignedPayload)
+	r.Header.Set("X-Amz-Cf-Id", "edge")
+	r.Header.Set("X-Amzn-Trace-Id", "Root=1")
+	if _, errCode := extractSignedHeaders([]string{"host"}, r); errCode != ErrNone {
+		t.Fatalf("exempt headers: expected %d, got %d", ErrNone, errCode)
+	}
+}

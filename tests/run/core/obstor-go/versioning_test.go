@@ -29,6 +29,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/obstor/obstor-go/v7"
 	"github.com/obstor/obstor-go/v7/pkg/credentials"
 )
 

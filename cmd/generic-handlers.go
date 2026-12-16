@@ -233,8 +233,8 @@ func guessIsMetricsReq(req *http.Request) bool {
 	}
 	aType := getRequestAuthType(req)
 	return (aType == authTypeAnonymous || aType == authTypeJWT) &&
-		req.URL.Path == obstorReservedBucketPath+prometheusMetricsV2ClusterPath ||
-		req.URL.Path == obstorReservedBucketPath+prometheusMetricsV2NodePath
+		(req.URL.Path == obstorReservedBucketPath+prometheusMetricsV2ClusterPath ||
+			req.URL.Path == obstorReservedBucketPath+prometheusMetricsV2NodePath)
 }
 
 // guessIsRPCReq - returns true if the request is for an RPC endpoint.
@@ -612,7 +612,6 @@ var securityResponseHeaders = [][2]string{
 	{"Content-Security-Policy", "block-all-mixed-content"},
 	{"X-Content-Type-Options", "nosniff"},
 	{"X-Frame-Options", "deny"},
-	{"Strict-Transport-Security", "max-age=31536000; includeSubDomains"},
 }
 
 func addSecurityHeaders(h http.Handler) http.Handler {
@@ -620,6 +619,26 @@ func addSecurityHeaders(h http.Handler) http.Handler {
 		hdr := w.Header()
 		for _, pair := range securityResponseHeaders {
 			hdr.Set(pair[0], pair[1])
+		}
+		// Send HSTS over TLS only.
+		if r.TLS != nil {
+			hdr.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
+// Set security headers for the console.
+func consoleSecurityHeaders(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hdr := w.Header()
+		hdr.Set("X-Frame-Options", "deny")
+		hdr.Set("Content-Security-Policy", "frame-ancestors 'none'; object-src 'none'; base-uri 'self'")
+		hdr.Set("X-Content-Type-Options", "nosniff")
+		hdr.Set("Referrer-Policy", "no-referrer")
+		hdr.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		if r.TLS != nil {
+			hdr.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 		}
 		h.ServeHTTP(w, r)
 	})

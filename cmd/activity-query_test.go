@@ -260,3 +260,29 @@ func TestGatherPeerActivityTimeout(t *testing.T) {
 		t.Fatalf("no peers: %+v, %d missing; want nothing", pages, missing)
 	}
 }
+
+// Check pagination with masked nodes outside settings
+func TestActivityNodeMasked(t *testing.T) {
+	prev := globalLocalNodeName
+	globalLocalNodeName = "10.1.2.3:9000"
+	defer func() { globalLocalNodeName = prev }()
+
+	e := activityEvent{Node: "10.1.2.3:9000", AccessKey: "me", Seq: 7}
+	low := &activityViewer{self: map[string]bool{"me": true}}
+	got := low.mask(e)
+	if got.Node == e.Node || got.Node == "" || got.Node != low.mask(e).Node {
+		t.Fatalf("node shown to a low-privilege viewer as %q", got.Node)
+	}
+	c := low.maskCursor(&ActivityCursor{Node: e.Node, Seq: 7})
+	if c.Node != got.Node {
+		t.Fatalf("cursor node = %q, want the same token %q", c.Node, got.Node)
+	}
+	low.unmaskCursor(c)
+	if c.Node != e.Node {
+		t.Fatalf("cursor resolved to %q, want %q", c.Node, e.Node)
+	}
+	admin := &activityViewer{settings: true, users: true}
+	if admin.mask(e).Node != e.Node {
+		t.Fatal("settings viewer lost the node address")
+	}
+}

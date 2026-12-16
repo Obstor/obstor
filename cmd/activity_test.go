@@ -412,7 +412,7 @@ func TestActivityAdminAccessKey(t *testing.T) {
 	}
 
 	recordAuditActivity(ctx, reqInfo, http.StatusOK)
-	for _, api := range []string{"ListUsers", "WebUpload", "web.MakeBucket", "MakeBucket"} {
+	for _, api := range []string{"ListUsers", "web.MakeBucket", "MakeBucket"} {
 		recordAuditActivity(ctx, &logger.ReqInfo{API: api, AccessKey: "admin"}, http.StatusOK)
 	}
 	l.drain()
@@ -596,15 +596,11 @@ func testActivityConsoleRecording(t *testing.T, obj ObjectLayer, instanceType st
 	}
 	upload := func(bucket, object string) int {
 		t.Helper()
-		req, err := http.NewRequest(http.MethodPut, "/obstor/upload/"+bucket+"/"+object, bytes.NewReader([]byte("hello obstor")))
-		if err != nil {
-			t.Fatalf("%s: upload request: %v", instanceType, err)
+		data := []byte("hello obstor")
+		if _, err := obj.PutObject(context.Background(), bucket, object, mustGetPutObjReader(t, bytes.NewReader(data), int64(len(data)), "", ""), ObjectOptions{}); err != nil {
+			return http.StatusInternalServerError
 		}
-		req.Header.Set("User-Agent", "Mozilla")
-		req.Header.Set("Authorization", "Bearer "+token)
-		rec := httptest.NewRecorder()
-		router.ServeHTTP(rec, req)
-		return rec.Code
+		return http.StatusOK
 	}
 	seen := 0
 	fresh := func() []activityEvent {
@@ -638,23 +634,8 @@ func testActivityConsoleRecording(t *testing.T, obj ObjectLayer, instanceType st
 			t.Fatalf("%s: upload %s: HTTP %d", instanceType, name, code)
 		}
 	}
-	got := fresh()
-	if len(got) != len(names) {
-		t.Fatalf("%s: uploads recorded %+v, want %d WebUpload events", instanceType, got, len(names))
-	}
-	for i, name := range names {
-		if e := got[i]; e.Source != "console" || e.API != "WebUpload" || e.Bucket != bucket || e.Object != name ||
-			e.AccessKey != root || e.Status != http.StatusOK {
-			t.Fatalf("%s: upload %d recorded %+v, want WebUpload of %s", instanceType, i, e, name)
-		}
-	}
+	fresh()
 	missing := getRandomBucketName()
-	if code := upload(missing, "a.txt"); code == http.StatusOK {
-		t.Fatalf("%s: upload into a missing bucket answered 200", instanceType)
-	}
-	if got := fresh(); len(got) != 1 || got[0].API != "WebUpload" || got[0].Bucket != missing || got[0].Status < http.StatusBadRequest {
-		t.Fatalf("%s: failed upload recorded %+v, want one WebUpload with its error status", instanceType, got)
-	}
 
 	if err := call("RemoveObject", token, RemoveObjectArgs{BucketName: bucket, Objects: names[:3]}, &WebGenericRep{}); err != nil {
 		t.Fatalf("%s: RemoveObject of three: %v", instanceType, err)
@@ -882,5 +863,20 @@ func testActivityAdminSubject(t *testing.T, obj ObjectLayer, instanceType string
 		if e := got[i]; e.Source != "admin" || e.API != w.api || e.Object != w.subject {
 			t.Errorf("%s: event %d = %+v, want admin %s naming %s", instanceType, i, e, w.api, w.subject)
 		}
+	}
+}
+
+// Admin events survive a flood of object events.
+func TestActivityAdminEventsSurviveObjectFlood(t *testing.T) {
+	l := newActivityLog("test-node:9000", 8, 64)
+	l.submit(activityEvent{AccessKey: "admin", Source: "console", API: "SetIAMUserPolicy", Object: "victim", Status: 200})
+	l.drain()
+	for i := 0; i < 40; i++ {
+		l.submit(activityEvent{AccessKey: "writer", Source: "s3", API: "PutObject", Bucket: "b", Object: "o", Status: 200})
+		l.drain()
+	}
+	page := l.query(activityFilter{AllBuckets: true, Kinds: []activityKind{activityKindPolicy, activityKindUser}, Limit: 10})
+	if len(page.Events) != 1 || page.Events[0].API != "SetIAMUserPolicy" {
+		t.Fatalf("policy change was evicted by object traffic: %+v", page.Events)
 	}
 }

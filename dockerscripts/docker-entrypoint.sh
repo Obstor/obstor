@@ -24,6 +24,7 @@ if [ "${1}" != "obstor" ]; then
 fi
 
 docker_secrets_env() {
+    : "${OBSTOR_ROOT_USER_FILE:=access_key}" "${OBSTOR_ROOT_PASSWORD_FILE:=secret_key}" "${OBSTOR_KMS_SECRET_KEY_FILE:=kms_master_key}"
     if [ -f "$OBSTOR_ROOT_USER_FILE" ]; then
         ROOT_USER_FILE="$OBSTOR_ROOT_USER_FILE"
     else
@@ -61,20 +62,36 @@ docker_kms_encryption_env() {
     fi
 }
 
-# su-exec to requested user, if service cannot run exec will fail.
-docker_switch_user() {
-    if [ -n "${OBSTOR_USERNAME}" ] && [ -n "${OBSTOR_GROUPNAME}" ]; then
-        if [ -n "${OBSTOR_UID}" ] && [ -n "${OBSTOR_GID}" ]; then
-            groupadd -g "$OBSTOR_GID" "$OBSTOR_GROUPNAME" && \
-                useradd -u "$OBSTOR_UID" -g "$OBSTOR_GROUPNAME" "$OBSTOR_USERNAME"
-        else
-            groupadd "$OBSTOR_GROUPNAME" && \
-                useradd -g "$OBSTOR_GROUPNAME" "$OBSTOR_USERNAME"
-        fi
-        exec setpriv --reuid="${OBSTOR_USERNAME}" --regid="${OBSTOR_GROUPNAME}" --keep-groups "$@"
-    else
-        exec "$@"
-    fi
+# Print drive paths, expanding ranges such as /data{1...4}.
+docker_drive_dirs() {
+    case "$1" in
+        /*\{*...*\}*)
+            prefix="${1%%\{*}"
+            rest="${1#*\{}"
+            range="${rest%%\}*}"
+            suffix="${rest#*\}}"
+            lo="${range%%...*}"
+            hi="${range##*...}"
+            case "$lo$hi$suffix" in
+                *[!0-9/a-zA-Z._-]*|"") printf '%s\n' "$prefix"* ;;
+                *) for i in $(seq "$lo" "$hi" 2>/dev/null); do printf '%s\n' "$prefix$i$suffix"; done ;;
+            esac
+            ;;
+        /*) printf '%s\n' "$1" ;;
+    esac
+}
+
+# Give obstor ownership of data directories and restart.
+docker_drop_root() {
+    [ "$(id -u)" = "0" ] || return 0
+    for arg in /data "$@"; do
+        docker_drive_dirs "$arg" | while IFS= read -r dir; do
+            mkdir -p "$dir" 2>/dev/null
+            [ -d "$dir" ] || continue
+            [ "$(stat -c %U "$dir")" = "obstor" ] || chown -R obstor:obstor "$dir"
+        done
+    done
+    HOME=/home/obstor exec su-exec obstor:obstor "$0" "$@"
 }
 
 # Start frontend if enabled
@@ -132,6 +149,9 @@ start_frontend() {
     fi
 }
 
+## Drop root before starting server or console
+docker_drop_root "$@"
+
 ## Load secrets
 docker_secrets_env
 docker_kms_encryption_env
@@ -139,5 +159,4 @@ docker_kms_encryption_env
 ## Start frontend
 start_frontend "$@"
 
-## Switch to user and exec obstor
-docker_switch_user "$@"
+exec "$@"

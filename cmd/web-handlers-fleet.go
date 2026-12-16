@@ -129,9 +129,9 @@ func fleetServersPage(views []MemberView, offset, limit int) ([]FleetServerRow, 
 	if limit <= 0 {
 		limit = 256
 	}
-	end := offset + limit
-	if end > total {
-		end = total
+	end := total
+	if limit < end-offset {
+		end = offset + limit
 	}
 	rows := make([]FleetServerRow, 0, end-offset)
 	for _, v := range views[offset:end] {

@@ -132,13 +132,12 @@ func nopCharsetConverter(label string, input io.Reader) (io.Reader, error) {
 
 // xmlDecoder provide decoded value in xml.
 func xmlDecoder(body io.Reader, v interface{}, size int64) error {
-	var lbody io.Reader
-	if size > 0 {
-		lbody = io.LimitReader(body, size)
-	} else {
-		lbody = body
+	// Cap XML request bodies regardless of Content-Length.
+	const maxXMLBodySize = 8 << 20
+	if size <= 0 || size > maxXMLBodySize {
+		size = maxXMLBodySize
 	}
-	d := xml.NewDecoder(lbody)
+	d := xml.NewDecoder(io.LimitReader(body, size))
 	// Ignore any encoding set in the XML body
 	d.CharsetReader = nopCharsetConverter
 	return d.Decode(v)
@@ -146,8 +145,12 @@ func xmlDecoder(body io.Reader, v interface{}, size int64) error {
 
 // hasContentMD5 returns true if Content-MD5 header is set.
 func hasContentMD5(h http.Header) bool {
-	_, ok := h[xhttp.ContentMD5]
-	return ok
+	if _, ok := h[xhttp.ContentMD5]; ok {
+		return true
+	}
+	// Accept x-amz-checksum-* for verification
+	algo, _, _, _ := requestChecksum(h)
+	return algo != ""
 }
 
 // / http://docs.aws.amazon.com/AmazonS3/latest/dev/UploadingObjects.html
