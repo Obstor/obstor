@@ -23,6 +23,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"math"
 	"math/rand"
 	"net/http"
 	"path"
@@ -34,6 +35,7 @@ import (
 	"github.com/obstor/obstor/cmd/logger"
 	"github.com/obstor/obstor/pkg/hash"
 	"github.com/obstor/obstor/pkg/madmin"
+	"github.com/obstor/obstor/pkg/sys"
 	sha256 "github.com/obstor/sha256-simd"
 )
 
@@ -59,6 +61,11 @@ const (
 
 	dedupRaw    = 0
 	dedupPacked = 1 // zstd
+
+	// dedupCommitWorkers caps concurrent chunk commits per upload.
+	dedupCommitWorkers = 4
+	// dedupReadAhead is chunks fetched past the current one.
+	dedupReadAhead = 2
 )
 
 // dedupGrace sets when unreferenced chunks can be swept.
@@ -73,10 +80,75 @@ var dedupGear = func() (t [256]uint64) {
 	return t
 }()
 
+// dedupBuffers hold an encoding byte and a chunk: 3 per upload, 2 per reader, 2 per token.
 var dedupBuffers = sync.Pool{New: func() interface{} {
-	b := make([]byte, dedupMaxChunk)
+	b := make([]byte, dedupMaxChunk+1)
 	return &b
 }}
+
+var (
+	dedupTokensOnce sync.Once
+	dedupTokens     chan struct{}
+)
+
+// dedupTokenPool caps extra commits and fetches server-wide at a quarter of RAM.
+func dedupTokenPool() chan struct{} {
+	dedupTokensOnce.Do(func() {
+		ram := uint64(8 << 30)
+		if stats, err := sys.GetStats(); err == nil {
+			ram = stats.TotalRAM
+		}
+		globalAPIConfig.mu.RLock()
+		drives := uint64(globalAPIConfig.totalDriveCount)
+		globalAPIConfig.mu.RUnlock()
+		cost := 2*(dedupMaxChunk+1) + drives*(blockSizeLarge+blockSizeSmall) + 2*blockSizeV1 + 2*blockSizeV2
+		dedupTokens = make(chan struct{}, max(ram/4/cost, dedupCommitWorkers-1))
+	})
+	return dedupTokens
+}
+
+// dedupTryToken takes a token without waiting.
+func dedupTryToken() bool {
+	select {
+	case dedupTokenPool() <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func dedupReleaseToken() { <-dedupTokenPool() }
+
+// dedupCommitSlot takes the upload's own slot or a token-backed one.
+func dedupCommitSlot(own, slots chan struct{}) (token bool) {
+	// Prefer the own slot so a lone commit spends no token.
+	select {
+	case own <- struct{}{}:
+		return false
+	default:
+	}
+	select {
+	case own <- struct{}{}:
+		return false
+	case slots <- struct{}{}:
+		if dedupTryToken() {
+			return true
+		}
+		<-slots
+	}
+	own <- struct{}{}
+	return false
+}
+
+// dedupReleaseSlot frees a slot taken by dedupCommitSlot.
+func dedupReleaseSlot(own, slots chan struct{}, token bool) {
+	if token {
+		dedupReleaseToken()
+		<-slots
+		return
+	}
+	<-own
+}
 
 var dedupZstd, _ = zstd.NewWriter(nil)
 
@@ -113,15 +185,31 @@ func newDedupReader(bucket string, r io.Reader, on int64) io.ReadCloser {
 	return pr
 }
 
-// dedupStore writes chunks and manifest records in order.
-func dedupStore(ctx context.Context, bucket string, r io.Reader, on int64, manifest io.Writer) error {
+// dedupStore writes manifest records in order and returns after all chunk commits end.
+func dedupStore(ctx context.Context, bucket string, r io.Reader, on int64, manifest io.Writer) (err error) {
 	objAPI := newObjectLayerFn()
 	if objAPI == nil {
 		return errServerNotInitialized
 	}
 	bufp := dedupBuffers.Get().(*[]byte)
 	defer dedupBuffers.Put(bufp)
-	buf := *bufp
+	buf := (*bufp)[:dedupMaxChunk]
+
+	var (
+		wg        sync.WaitGroup
+		mu        sync.Mutex
+		commitErr error
+		// Sums in flight, so repeated chunks are written once.
+		inflight = make(map[[sha256.Size]byte]struct{}, dedupCommitWorkers)
+		own      = make(chan struct{}, 1)
+		slots    = make(chan struct{}, dedupCommitWorkers-1)
+	)
+	defer func() {
+		wg.Wait()
+		if err == nil {
+			err = commitErr
+		}
+	}()
 
 	var total int64
 	for n, eof := 0, false; ; {
@@ -142,8 +230,39 @@ func dedupStore(ctx context.Context, bucket string, r io.Reader, on int64, manif
 		sum := sha256.Sum256(buf[:cut])
 		copy(rec[:], sum[:])
 		binary.BigEndian.PutUint32(rec[sha256.Size:], uint32(cut))
-		if err := dedupPutChunk(ctx, objAPI, bucket, sum, buf[:cut]); err != nil {
-			return err
+		mu.Lock()
+		failed := commitErr
+		_, dup := inflight[sum]
+		mu.Unlock()
+		if failed != nil {
+			return failed
+		}
+		if !dup {
+			token := dedupCommitSlot(own, slots)
+			mu.Lock()
+			if failed = commitErr; failed == nil {
+				inflight[sum] = struct{}{}
+			}
+			mu.Unlock()
+			if failed != nil {
+				dedupReleaseSlot(own, slots, token)
+				return failed
+			}
+			chunkp := dedupBuffers.Get().(*[]byte)
+			raw := append((*chunkp)[:1], buf[:cut]...)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				err := dedupPutChunk(ctx, objAPI, bucket, sum, raw)
+				dedupBuffers.Put(chunkp)
+				mu.Lock()
+				delete(inflight, sum)
+				if err != nil && commitErr == nil {
+					commitErr = err
+				}
+				mu.Unlock()
+				dedupReleaseSlot(own, slots, token)
+			}()
 		}
 		if _, err := manifest.Write(rec[:]); err != nil {
 			return err
@@ -158,8 +277,8 @@ func dedupStore(ctx context.Context, bucket string, r io.Reader, on int64, manif
 	return nil
 }
 
-// dedupPutChunk stores a chunk unless a current copy exists.
-func dedupPutChunk(ctx context.Context, objAPI ObjectLayer, bucket string, sum [sha256.Size]byte, chunk []byte) error {
+// dedupPutChunk stores chunk raw[1:] unless a current copy exists; raw[0] holds the encoding.
+func dedupPutChunk(ctx context.Context, objAPI ObjectLayer, bucket string, sum [sha256.Size]byte, raw []byte) error {
 	key := dedupChunkKey(bucket, sum[:])
 	// Rewrite missing or unreadable chunks.
 	if oi, err := objAPI.GetObjectInfo(ctx, obstorMetaBucket, key, ObjectOptions{}); err == nil {
@@ -167,13 +286,14 @@ func dedupPutChunk(ctx context.Context, objAPI ObjectLayer, bucket string, sum [
 			return nil
 		}
 	}
-	stored := append(make([]byte, 0, len(chunk)+1), dedupRaw)
-	if packed := dedupZstd.EncodeAll(chunk, []byte{dedupPacked}); len(packed) < len(chunk)/10*9 {
+	raw[0] = dedupRaw
+	stored, chunk := raw, raw[1:]
+	packp := dedupBuffers.Get().(*[]byte)
+	defer dedupBuffers.Put(packp)
+	if packed := dedupZstd.EncodeAll(chunk, append((*packp)[:0], dedupPacked)); len(packed) < len(chunk)/10*9 {
 		stored = packed
-	} else {
-		stored = append(stored, chunk...)
 	}
-	if err := globalDedupPending.charge(ctx, bucket, sum, int64(len(stored))); err != nil {
+	if err := globalDedupPending.charge(bucket, sum, int64(len(stored))); err != nil {
 		return err
 	}
 	return dedupPutStored(ctx, objAPI, key, stored)
@@ -185,6 +305,7 @@ const dedupPendingMax = 1 << 20
 // dedupPending charges uncommitted chunks against bucket quota.
 // Per-node charges expire at dedupGrace or restart.
 type dedupPending struct {
+	// mu also makes quota check and reservation atomic.
 	mu     sync.Mutex
 	chunks map[string]map[[sha256.Size]byte]dedupPendingChunk
 	bytes  map[string]int64
@@ -200,29 +321,39 @@ var globalDedupPending = &dedupPending{
 	bytes:  map[string]int64{},
 }
 
-// charge reserves quota for a chunk before storage.
-func (d *dedupPending) charge(ctx context.Context, bucket string, sum [sha256.Size]byte, size int64) error {
+// charge reserves quota for a chunk before storage, once per sum.
+func (d *dedupPending) charge(bucket string, sum [sha256.Size]byte, size int64) error {
 	if globalBucketQuotaSys == nil {
 		return nil
 	}
-	if q, err := globalBucketQuotaSys.Get(bucket); err != nil || q == nil || q.Type != madmin.HardQuota || q.Quota == 0 {
+	q, err := globalBucketQuotaSys.Get(bucket)
+	if err != nil || q == nil || q.Type != madmin.HardQuota || q.Quota == 0 {
 		return nil
 	}
-	if err := enforceBucketQuota(ctx, bucket, size); err != nil {
+	objAPI := newObjectLayerFn()
+	if objAPI == nil {
+		return errServerNotInitialized
+	}
+	dui, err := globalBucketQuotaSys.Usage(objAPI)
+	if err != nil {
 		return err
 	}
+	used := dui.BucketsUsage[bucket].Size
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.chunks[bucket] == nil {
 		d.chunks[bucket] = map[[sha256.Size]byte]dedupPendingChunk{}
 	}
-	if old, ok := d.chunks[bucket][sum]; ok {
-		d.bytes[bucket] -= old.size
-	} else if len(d.chunks[bucket]) >= dedupPendingMax {
+	old, pending := d.chunks[bucket][sum]
+	if !pending && len(d.chunks[bucket]) >= dedupPendingMax {
+		return BucketQuotaExceeded{Bucket: bucket}
+	}
+	// Check under mu so concurrent commits cannot overshoot quota.
+	if grow := size - old.size; (!pending || grow > 0) && used+uint64(d.bytes[bucket]+grow) >= q.Quota {
 		return BucketQuotaExceeded{Bucket: bucket}
 	}
 	d.chunks[bucket][sum] = dedupPendingChunk{size: size, at: time.Now()}
-	d.bytes[bucket] += size
+	d.bytes[bucket] += size - old.size
 	return nil
 }
 
@@ -290,13 +421,25 @@ func dedupTouch(ctx context.Context, objAPI ObjectLayer, key string) error {
 	return err
 }
 
-func dedupGetStored(ctx context.Context, objAPI ObjectLayer, key string) ([]byte, error) {
+// dedupGetStored reads a stored chunk into buf, allocating if buf is small.
+func dedupGetStored(ctx context.Context, objAPI ObjectLayer, key string, buf []byte) ([]byte, error) {
 	gr, err := objAPI.GetObjectNInfo(ctx, obstorMetaBucket, key, nil, http.Header{}, readLock, ObjectOptions{})
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = gr.Close() }()
-	return io.ReadAll(gr)
+	size := gr.ObjInfo.Size
+	if size < 0 || size > dedupMaxChunk+1 {
+		return nil, fmt.Errorf("stored chunk is %d bytes, over the %d byte limit", size, dedupMaxChunk+1)
+	}
+	if int64(cap(buf)) < size {
+		buf = make([]byte, size)
+	}
+	buf = buf[:size]
+	if _, err = io.ReadFull(gr, buf); err != nil {
+		return nil, err
+	}
+	return buf, nil
 }
 
 // dedupCommitted settles quota and renews chunks after slow uploads.
@@ -328,7 +471,7 @@ func dedupCommitted(ctx context.Context, objAPI ObjectLayer, oi ObjectInfo, star
 		}
 		if err = dedupTouch(ctx, objAPI, key); err != nil {
 			var stored []byte
-			if stored, err = dedupGetStored(ctx, objAPI, key); err == nil {
+			if stored, err = dedupGetStored(ctx, objAPI, key, nil); err == nil {
 				err = dedupPutStored(ctx, objAPI, key, stored)
 			}
 		}
@@ -344,60 +487,184 @@ func dedupCommitted(ctx context.Context, objAPI ObjectLayer, oi ObjectInfo, star
 	return fmt.Errorf("dedup: upload of %s/%s outlived its chunks, retry it: %w", oi.Bucket, oi.Name, err)
 }
 
-// dedupReader streams object data from a manifest, starting at skip.
+// dedupReader streams object data from a manifest, starting at skip, with read-ahead.
 type dedupReader struct {
 	bucket   string
 	manifest io.Reader
 	skip     int64
-	chunk    []byte
+	// limit caps bytes returned after skip when positive.
+	limit int64
+	chunk []byte
+
+	left   int64         // bytes still to queue
+	cur    *dedupFetch   // fetch backing chunk
+	queue  []*dedupFetch // started fetches in manifest order
+	end    error         // returned once queue drains
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
-func (d *dedupReader) Read(p []byte) (int, error) {
-	for len(d.chunk) == 0 {
+// dedupFetch reads one chunk in background.
+type dedupFetch struct {
+	done  chan struct{}
+	token bool // holds a token until freed
+	bufp  *[]byte
+	plain []byte
+	err   error
+}
+
+// run fetches bytes [off, off+n) of a size byte chunk.
+func (f *dedupFetch) run(ctx context.Context, bucket string, sum []byte, size, off, n int64) {
+	defer close(f.done)
+	objAPI := newObjectLayerFn()
+	if objAPI == nil {
+		f.err = errServerNotInitialized
+		return
+	}
+	key := dedupChunkKey(bucket, sum)
+	f.bufp = dedupBuffers.Get().(*[]byte)
+	plain, err := dedupGetStored(ctx, objAPI, key, *f.bufp)
+	switch {
+	case err != nil:
+	case len(plain) == 0:
+		err = io.ErrUnexpectedEOF
+	case plain[0] == dedupPacked:
+		outp := dedupBuffers.Get().(*[]byte)
+		plain, err = dedupUnzstd.DecodeAll(plain[1:], (*outp)[:0])
+		dedupBuffers.Put(f.bufp)
+		f.bufp = outp
+	default:
+		plain = plain[1:]
+	}
+	if err == nil && int64(len(plain)) != size {
+		err = io.ErrUnexpectedEOF
+	}
+	if err != nil {
+		f.err = fmt.Errorf("dedup: bucket %s chunk %s: %w", bucket, path.Base(key), err)
+		return
+	}
+	f.plain = plain[off : off+n]
+}
+
+// free returns the fetch buffer and token.
+func (f *dedupFetch) free() {
+	if f.bufp != nil {
+		dedupBuffers.Put(f.bufp)
+		f.bufp, f.plain = nil, nil
+	}
+	if f.token {
+		dedupReleaseToken()
+		f.token = false
+	}
+}
+
+// fill starts fetches until the queue is full, the manifest ends, or no token is free.
+func (d *dedupReader) fill() {
+	if d.ctx == nil {
+		d.ctx, d.cancel = context.WithCancel(GlobalContext)
+		if d.left = d.limit; d.left <= 0 {
+			d.left = math.MaxInt64
+		}
+	}
+	for len(d.queue) <= dedupReadAhead && d.end == nil {
+		// Only fetches past the first need a token.
+		token := len(d.queue) > 0
+		if token && !dedupTryToken() {
+			return
+		}
+		if !d.next(token) && token {
+			dedupReleaseToken()
+		}
+	}
+}
+
+// next queues a fetch for the next record past skip; false at manifest end.
+func (d *dedupReader) next(token bool) bool {
+	for {
 		var rec [dedupRecordSize]byte
 		if _, err := io.ReadFull(d.manifest, rec[:]); err != nil {
 			// io.EOF between records marks the end of the object.
-			return 0, err
+			d.end = err
+			return false
 		}
 		size := int64(binary.BigEndian.Uint32(rec[sha256.Size:]))
 		if size > dedupMaxChunk {
-			return 0, fmt.Errorf("dedup: bucket %s manifest names a %d byte chunk, over the %d byte limit", d.bucket, size, dedupMaxChunk)
+			d.end = fmt.Errorf("dedup: bucket %s manifest names a %d byte chunk, over the %d byte limit", d.bucket, size, dedupMaxChunk)
+			return false
 		}
 		if d.skip >= size {
 			d.skip -= size
 			continue
 		}
-		objAPI := newObjectLayerFn()
-		if objAPI == nil {
-			return 0, errServerNotInitialized
-		}
-		key := dedupChunkKey(d.bucket, rec[:sha256.Size])
-		// Fetch whole chunks sequentially. Prefetch if large GETs become slow.
-		plain, err := dedupGetStored(GlobalContext, objAPI, key)
-		switch {
-		case err != nil:
-		case len(plain) == 0:
-			err = io.ErrUnexpectedEOF
-		case plain[0] == dedupPacked:
-			plain, err = dedupUnzstd.DecodeAll(plain[1:], make([]byte, 0, size))
-		default:
-			plain = plain[1:]
-		}
-		if err == nil && int64(len(plain)) != size {
-			err = io.ErrUnexpectedEOF
-		}
-		if err != nil {
-			return 0, fmt.Errorf("dedup: bucket %s chunk %s: %w", d.bucket, path.Base(key), err)
-		}
-		d.chunk = plain[d.skip:]
+		off := d.skip
+		n := min(size-off, d.left)
 		d.skip = 0
+		if d.left -= n; d.left == 0 {
+			d.end = io.EOF
+		}
+		f := &dedupFetch{done: make(chan struct{}), token: token}
+		d.queue = append(d.queue, f)
+		go f.run(d.ctx, d.bucket, rec[:sha256.Size], size, off, n)
+		return true
+	}
+}
+
+func (d *dedupReader) Read(p []byte) (int, error) {
+	for len(d.chunk) == 0 {
+		if d.cur != nil {
+			d.cur.free()
+			d.cur = nil
+		}
+		d.fill()
+		if len(d.queue) == 0 {
+			d.stop()
+			return 0, d.end
+		}
+		f := d.queue[0]
+		d.queue = append(d.queue[:0], d.queue[1:]...)
+		<-f.done
+		// Finished fetches return their token; readers hold tokens only for read-ahead.
+		if f.token {
+			dedupReleaseToken()
+			f.token = false
+		}
+		d.cur = f
+		if f.err != nil {
+			d.stop()
+			d.end = f.err
+			return 0, f.err
+		}
+		d.chunk = f.plain
 	}
 	n := copy(p, d.chunk)
 	d.chunk = d.chunk[n:]
 	return n, nil
 }
 
-func (d *dedupReader) Close() { d.chunk = nil }
+// stop cancels started fetches, waits, and frees their buffers.
+func (d *dedupReader) stop() {
+	if d.cancel != nil {
+		d.cancel()
+	}
+	for _, f := range d.queue {
+		<-f.done
+		f.free()
+	}
+	d.queue = nil
+	if d.cur != nil {
+		d.cur.free()
+		d.cur = nil
+	}
+	d.chunk = nil
+}
+
+// Close stops read-ahead; not safe concurrent with Read.
+func (d *dedupReader) Close() {
+	d.stop()
+	if d.end == nil {
+		d.end = io.ErrClosedPipe
+	}
+}
 
 // initDedupSweep reclaims unreferenced chunks daily.
 func initDedupSweep(ctx context.Context, objAPI ObjectLayer) {

@@ -9,17 +9,17 @@
     "format": "biome check --write && tsc --noEmit"
   },
   "dependencies": {
-    "next": "^16.5.1",
+    "next": "^16.5.2",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.11",
-    "@iconify/json": "^2.2.569",
+    "@iconify/json": "^2.2.570",
     "@iconify/tailwind4": "^1.2.3",
     "@tailwindcss/postcss": "^4.3.5",
     "@types/node": "^26.6.12",
-    "@types/react": "^19.3.3",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "postcss": "^8.5.35",
     "tailwindcss": "^4.3.5",

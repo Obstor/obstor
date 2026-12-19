@@ -38,7 +38,7 @@ func (e Erasure) Heal(ctx context.Context, readers []io.ReaderAt, writers []io.W
 	}()
 	buf := make([]byte, e.blockSize)
 	// quorum is 1 because CreateFile should continue writing as long as we are writing to even 1 disk.
-	n, err := e.Encode(ctx, r, writers, buf, 1)
+	n, err := e.Encode(ctx, r, writers, buf, nil, 1)
 	if err != nil {
 		return err
 	}

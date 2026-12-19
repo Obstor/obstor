@@ -334,7 +334,7 @@ func (z *dataUsageCacheInfo) DecodeMsg(dc *msgp.Reader) (err error) {
 
 // EncodeMsg implements msgp.Encodable
 func (z *dataUsageCacheInfo) EncodeMsg(en *msgp.Writer) (err error) {
-	// Check for omitted fields
+	// check for omitted fields
 	zb0001Len := uint32(5)
 	var zb0001Mask uint8 /* 5 bits */
 	_ = zb0001Mask
@@ -342,7 +342,7 @@ func (z *dataUsageCacheInfo) EncodeMsg(en *msgp.Writer) (err error) {
 		zb0001Len--
 		zb0001Mask |= 0x10
 	}
-	// Variable map header, size zb0001Len
+	// variable map header, size zb0001Len
 	err = en.Append(0x80 | uint8(zb0001Len))
 	if err != nil {
 		return
@@ -350,7 +350,7 @@ func (z *dataUsageCacheInfo) EncodeMsg(en *msgp.Writer) (err error) {
 
 	// skip if no fields are to be emitted
 	if zb0001Len != 0 {
-		// Write "Name"
+		// write "Name"
 		err = en.Append(0xa4, 0x4e, 0x61, 0x6d, 0x65)
 		if err != nil {
 			return
@@ -360,7 +360,7 @@ func (z *dataUsageCacheInfo) EncodeMsg(en *msgp.Writer) (err error) {
 			err = msgp.WrapError(err, "Name")
 			return
 		}
-		// Write "NextCycle"
+		// write "NextCycle"
 		err = en.Append(0xa9, 0x4e, 0x65, 0x78, 0x74, 0x43, 0x79, 0x63, 0x6c, 0x65)
 		if err != nil {
 			return
@@ -370,7 +370,7 @@ func (z *dataUsageCacheInfo) EncodeMsg(en *msgp.Writer) (err error) {
 			err = msgp.WrapError(err, "NextCycle")
 			return
 		}
-		// Write "LastUpdate"
+		// write "LastUpdate"
 		err = en.Append(0xaa, 0x4c, 0x61, 0x73, 0x74, 0x55, 0x70, 0x64, 0x61, 0x74, 0x65)
 		if err != nil {
 			return
@@ -380,7 +380,7 @@ func (z *dataUsageCacheInfo) EncodeMsg(en *msgp.Writer) (err error) {
 			err = msgp.WrapError(err, "LastUpdate")
 			return
 		}
-		// Write "SkipHealing"
+		// write "SkipHealing"
 		err = en.Append(0xab, 0x53, 0x6b, 0x69, 0x70, 0x48, 0x65, 0x61, 0x6c, 0x69, 0x6e, 0x67)
 		if err != nil {
 			return
@@ -391,7 +391,7 @@ func (z *dataUsageCacheInfo) EncodeMsg(en *msgp.Writer) (err error) {
 			return
 		}
 		if (zb0001Mask & 0x10) == 0 { // if not omitted
-			// Write "BloomFilter"
+			// write "BloomFilter"
 			err = en.Append(0xab, 0x42, 0x6c, 0x6f, 0x6f, 0x6d, 0x46, 0x69, 0x6c, 0x74, 0x65, 0x72)
 			if err != nil {
 				return
@@ -409,7 +409,7 @@ func (z *dataUsageCacheInfo) EncodeMsg(en *msgp.Writer) (err error) {
 // MarshalMsg implements msgp.Marshaler
 func (z *dataUsageCacheInfo) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
-	// Check for omitted fields
+	// check for omitted fields
 	zb0001Len := uint32(5)
 	var zb0001Mask uint8 /* 5 bits */
 	_ = zb0001Mask
@@ -417,10 +417,10 @@ func (z *dataUsageCacheInfo) MarshalMsg(b []byte) (o []byte, err error) {
 		zb0001Len--
 		zb0001Mask |= 0x10
 	}
-	// Variable map header, size zb0001Len
+	// variable map header, size zb0001Len
 	o = append(o, 0x80|uint8(zb0001Len))
 
-	// Skip if no fields are to be emitted
+	// skip if no fields are to be emitted
 	if zb0001Len != 0 {
 		// string "Name"
 		o = append(o, 0xa4, 0x4e, 0x61, 0x6d, 0x65)
@@ -558,7 +558,7 @@ func (z *dataUsageEntry) DecodeMsg(dc *msgp.Reader) (err error) {
 
 // EncodeMsg implements msgp.Encodable
 func (z *dataUsageEntry) EncodeMsg(en *msgp.Writer) (err error) {
-	// Array header, size 4
+	// array header, size 4
 	err = en.Append(0x94)
 	if err != nil {
 		return
@@ -596,7 +596,7 @@ func (z *dataUsageEntry) EncodeMsg(en *msgp.Writer) (err error) {
 // MarshalMsg implements msgp.Marshaler
 func (z *dataUsageEntry) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
-	// Array header, size 4
+	// array header, size 4
 	o = append(o, 0x94)
 	o, err = z.Children.MarshalMsg(o)
 	if err != nil {

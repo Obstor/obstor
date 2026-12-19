@@ -21,10 +21,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"io"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	humanize "github.com/dustin/go-humanize"
+	"github.com/obstor/obstor/pkg/bpool"
 )
 
 type badDisk struct{ StorageAPI }
@@ -97,7 +101,8 @@ func TestErasureEncode(t *testing.T) {
 			setup.Remove()
 			t.Fatalf("Test %d: failed to create ErasureStorage: %v", i, err)
 		}
-		buffer := make([]byte, test.blocksize, 2*test.blocksize)
+		bp := bpool.NewBytePoolCap(1, int(test.blocksize), 2*int(test.blocksize))
+		buffer := bp.Get()
 
 		data := make([]byte, test.data)
 		if _, err = io.ReadFull(rand.Reader, data); err != nil {
@@ -111,7 +116,7 @@ func TestErasureEncode(t *testing.T) {
 			}
 			writers[i] = newBitrotWriter(disk, "testbucket", "object", erasure.ShardFileSize(int64(len(data[test.offset:]))), test.algorithm, erasure.ShardSize(), false)
 		}
-		n, err := erasure.Encode(context.Background(), bytes.NewReader(data[test.offset:]), writers, buffer, erasure.dataBlocks+1)
+		n, err := erasure.Encode(context.Background(), bytes.NewReader(data[test.offset:]), writers, buffer, bp, erasure.dataBlocks+1)
 		closeBitrotWriters(writers)
 		if err != nil && !test.shouldFail {
 			t.Errorf("Test %d: should pass but failed with: %v", i, err)
@@ -146,7 +151,7 @@ func TestErasureEncode(t *testing.T) {
 			if test.offDisks > 0 {
 				writers[0] = nil
 			}
-			n, err = erasure.Encode(context.Background(), bytes.NewReader(data[test.offset:]), writers, buffer, erasure.dataBlocks+1)
+			n, err = erasure.Encode(context.Background(), bytes.NewReader(data[test.offset:]), writers, buffer, bp, erasure.dataBlocks+1)
 			closeBitrotWriters(writers)
 			if err != nil && !test.shouldFailQuorum {
 				t.Errorf("Test %d: should pass but failed with: %v", i, err)
@@ -200,7 +205,7 @@ func benchmarkErasureEncode(data, parity, dataDown, parityDown int, size int64, 
 			writers[i] = newBitrotWriter(disk, "testbucket", "object",
 				erasure.ShardFileSize(size), DefaultBitrotAlgorithm, erasure.ShardSize(), false)
 		}
-		_, err := erasure.Encode(context.Background(), bytes.NewReader(content), writers, buffer, erasure.dataBlocks+1)
+		_, err := erasure.Encode(context.Background(), bytes.NewReader(content), writers, buffer, nil, erasure.dataBlocks+1)
 		closeBitrotWriters(writers)
 		if err != nil {
 			panic(err)
@@ -247,4 +252,207 @@ func BenchmarkErasureEncode_16_40MB(b *testing.B) {
 	b.Run(" X0000000|00000000 ", func(b *testing.B) { benchmarkErasureEncode(8, 8, 1, 0, size, b) })
 	b.Run(" 00000000|XXXXXXX0 ", func(b *testing.B) { benchmarkErasureEncode(8, 8, 0, 7, size, b) })
 	b.Run(" XXXXXXX0|00000000 ", func(b *testing.B) { benchmarkErasureEncode(8, 8, 7, 0, size, b) })
+}
+
+// delayedBlockReader returns at most one block per Read after a fixed delay.
+type delayedBlockReader struct {
+	data  []byte
+	block int
+	delay time.Duration
+}
+
+func (r *delayedBlockReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	time.Sleep(r.delay)
+	n := copy(p[:min(len(p), r.block)], r.data)
+	r.data = r.data[n:]
+	return n, nil
+}
+
+// delayedWriter delays each Write.
+type delayedWriter struct{ delay time.Duration }
+
+func (w delayedWriter) Write(p []byte) (int, error) {
+	time.Sleep(w.delay)
+	return len(p), nil
+}
+
+// BenchmarkErasureEncodeLatency models a large PUT with per-block client and drive latency.
+func BenchmarkErasureEncodeLatency(b *testing.B) {
+	const (
+		size       = 32 * humanize.MiByte
+		readDelay  = 2 * time.Millisecond
+		writeDelay = 2 * time.Millisecond
+	)
+	erasure, err := NewErasure(context.Background(), 4, 4, blockSizeV2)
+	if err != nil {
+		b.Fatal(err)
+	}
+	content := make([]byte, size)
+	bench := func(b *testing.B, bp *bpool.BytePoolCap) {
+		buffer := make([]byte, blockSizeV2, 2*blockSizeV2)
+		writers := make([]io.Writer, 8)
+		b.SetBytes(size)
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			for j := range writers {
+				writers[j] = delayedWriter{delay: writeDelay}
+			}
+			src := &delayedBlockReader{data: content, block: blockSizeV2, delay: readDelay}
+			if _, err := erasure.Encode(context.Background(), src, writers, buffer, bp, erasure.dataBlocks+1); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+	b.Run("lockstep", func(b *testing.B) { bench(b, nil) })
+	b.Run("overlap", func(b *testing.B) { bench(b, bpool.NewBytePoolCap(1, blockSizeV2, 2*blockSizeV2)) })
+}
+
+// recordingWriter keeps a copy of writes and can fail at a given one.
+type recordingWriter struct {
+	data   bytes.Buffer
+	delay  time.Duration
+	failAt int // first failing Write, -1 for never
+	writes int
+	active *atomic.Int32
+}
+
+func (w *recordingWriter) Write(p []byte) (int, error) {
+	w.active.Add(1)
+	defer w.active.Add(-1)
+	time.Sleep(w.delay)
+	if w.writes == w.failAt {
+		return 0, errFaultyDisk
+	}
+	w.writes++
+	return w.data.Write(p)
+}
+
+// countingReader serves fixed chunks, counts bytes consumed, and returns err when data runs out.
+type countingReader struct {
+	data  []byte
+	chunk int
+	read  int
+	err   error
+}
+
+func (r *countingReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, r.err
+	}
+	n := copy(p[:min(len(p), r.chunk)], r.data)
+	r.data = r.data[n:]
+	r.read += n
+	return n, nil
+}
+
+func TestErasureEncodeOverlap(t *testing.T) {
+	const (
+		dataBlocks, parityBlocks = 4, 2
+		blockSize                = 64 * humanize.KiByte
+	)
+	ctx := context.Background()
+	erasure, err := NewErasure(ctx, dataBlocks, parityBlocks, blockSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newWriters := func(active *atomic.Int32, failing int, failAt int) ([]*recordingWriter, []io.Writer) {
+		recs := make([]*recordingWriter, dataBlocks+parityBlocks)
+		writers := make([]io.Writer, len(recs))
+		for i := range recs {
+			recs[i] = &recordingWriter{delay: time.Millisecond, failAt: -1, active: active}
+			if i < failing {
+				recs[i].failAt = failAt
+			}
+			writers[i] = recs[i]
+		}
+		return recs, writers
+	}
+	newBuffers := func() ([]byte, *bpool.BytePoolCap) {
+		bp := bpool.NewBytePoolCap(1, blockSize, 2*blockSize)
+		return bp.Get(), bp
+	}
+
+	t.Run("shards match per-block encoding", func(t *testing.T) {
+		data := make([]byte, 5*blockSize+blockSize/2)
+		if _, err := io.ReadFull(rand.Reader, data); err != nil {
+			t.Fatal(err)
+		}
+		want := make([]bytes.Buffer, dataBlocks+parityBlocks)
+		for off := 0; off < len(data); off += blockSize {
+			block := append([]byte(nil), data[off:min(off+blockSize, len(data))]...)
+			shards, err := erasure.EncodeData(ctx, block)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := range shards {
+				want[i].Write(shards[i])
+			}
+		}
+		var active atomic.Int32
+		recs, writers := newWriters(&active, 0, -1)
+		buf, bp := newBuffers()
+		src := &countingReader{data: data, chunk: 10000, err: io.EOF}
+		n, err := erasure.Encode(ctx, src, writers, buf, bp, dataBlocks+1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n != int64(len(data)) {
+			t.Fatalf("wrote %d bytes, want %d", n, len(data))
+		}
+		for i := range recs {
+			if !bytes.Equal(recs[i].data.Bytes(), want[i].Bytes()) {
+				t.Fatalf("shard %d differs from per-block encoding", i)
+			}
+		}
+	})
+
+	t.Run("write quorum failure stops reading", func(t *testing.T) {
+		data := make([]byte, 10*blockSize)
+		var active atomic.Int32
+		_, writers := newWriters(&active, parityBlocks, 2)
+		buf, bp := newBuffers()
+		src := &countingReader{data: data, chunk: blockSize, err: io.EOF}
+		n, err := erasure.Encode(ctx, src, writers, buf, bp, dataBlocks+1)
+		if !errors.Is(err, errErasureWriteQuorum) {
+			t.Fatalf("got err %v, want %v", err, errErasureWriteQuorum)
+		}
+		if n != 0 {
+			t.Fatalf("got %d bytes on error, want 0", n)
+		}
+		if active.Load() != 0 {
+			t.Fatal("write still in flight after Encode returned")
+		}
+		// Block 2 fails; at most block 3 is read meanwhile.
+		if src.read > 4*blockSize {
+			t.Fatalf("read %d bytes after write quorum failure, want at most %d", src.read, 4*blockSize)
+		}
+	})
+
+	t.Run("read error waits for in-flight write", func(t *testing.T) {
+		data := make([]byte, 2*blockSize+blockSize/2)
+		errClientGone := errors.New("client gone")
+		var active atomic.Int32
+		recs, writers := newWriters(&active, 0, -1)
+		buf, bp := newBuffers()
+		src := &countingReader{data: data, chunk: blockSize, err: errClientGone}
+		n, err := erasure.Encode(ctx, src, writers, buf, bp, dataBlocks+1)
+		if !errors.Is(err, errClientGone) {
+			t.Fatalf("got err %v, want %v", err, errClientGone)
+		}
+		if n != 0 {
+			t.Fatalf("got %d bytes on error, want 0", n)
+		}
+		if active.Load() != 0 {
+			t.Fatal("write still in flight after Encode returned")
+		}
+		// Partial block read before the error is still written.
+		for i := range recs {
+			if recs[i].writes != 3 {
+				t.Fatalf("writer %d got %d writes, want 3", i, recs[i].writes)
+			}
+		}
+	})
 }

@@ -23,6 +23,7 @@ import (
 	"sync"
 
 	"github.com/obstor/obstor/cmd/logger"
+	"github.com/obstor/obstor/pkg/bpool"
 )
 
 // Write erasure-coded data to multiple disks in parallel.
@@ -61,38 +62,83 @@ func (p *parallelWriter) Write(ctx context.Context, blocks [][]byte) error {
 	return reduceWriteQuorumErrs(ctx, p.errs, objectOpIgnoredErrs, p.writeQuorum)
 }
 
-// Read from src, erasure encode and write to writers
-func (e *Erasure) Encode(ctx context.Context, src io.Reader, writers []io.Writer, buf []byte, quorum int) (total int64, err error) {
+// Encode reads block N+1 while writing block N when bp is non-nil, using a second buffer from bp.
+func (e *Erasure) Encode(ctx context.Context, src io.Reader, writers []io.Writer, buf []byte, bp *bpool.BytePoolCap, quorum int) (total int64, err error) {
 	writer := &parallelWriter{
 		writers:     writers,
 		writeQuorum: quorum,
 		errs:        make([]error, len(writers)),
 	}
 
+	// bufs[cur] fills from src while bufs[cur^1] is written.
+	bufs := [2][]byte{buf, nil}
+	var spare []byte
+	defer func() {
+		if spare != nil {
+			bp.Put(spare)
+		}
+	}()
+
+	var (
+		cur      int
+		inflight bool
+		pending  int64
+		done     = make(chan error, 1)
+	)
+	// wait blocks on the in-flight write and counts its bytes on success.
+	wait := func() error {
+		if !inflight {
+			return nil
+		}
+		inflight = false
+		if werr := <-done; werr != nil {
+			logger.LogIf(ctx, werr)
+			return werr
+		}
+		total += pending
+		return nil
+	}
+
 	for {
-		var blocks [][]byte
-		n, rerr := io.ReadFull(src, buf)
+		if bufs[cur] == nil {
+			spare = bp.Get()
+			bufs[cur] = spare[:len(buf)]
+		}
+		n, rerr := io.ReadFull(src, bufs[cur])
 		if n > 0 {
-			blocks, err = e.EncodeData(ctx, buf[:n])
-			if err != nil {
-				logger.LogIf(ctx, err)
-				return 0, err
+			blocks, eerr := e.EncodeData(ctx, bufs[cur][:n])
+			if werr := wait(); werr != nil {
+				return 0, werr
 			}
-
-			if err = writer.Write(ctx, blocks); err != nil {
-				logger.LogIf(ctx, err)
-				return 0, err
+			if eerr != nil {
+				logger.LogIf(ctx, eerr)
+				return 0, eerr
 			}
-
-			total += int64(n)
+			if bp == nil {
+				if werr := writer.Write(ctx, blocks); werr != nil {
+					logger.LogIf(ctx, werr)
+					return 0, werr
+				}
+				total += int64(n)
+			} else {
+				inflight, pending = true, int64(n)
+				go func() { done <- writer.Write(ctx, blocks) }()
+				cur ^= 1
+			}
 		}
 		if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
 			break
 		}
 		if rerr != nil {
+			if werr := wait(); werr != nil {
+				return 0, werr
+			}
 			logger.LogIf(ctx, rerr)
 			return 0, rerr
 		}
+	}
+	if werr := wait(); werr != nil {
+		return 0, werr
 	}
 	return total, nil
 }

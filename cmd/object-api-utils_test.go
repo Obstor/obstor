@@ -662,7 +662,7 @@ func TestCompressAlgorithmsRoundTrip(t *testing.T) {
 				t.Fatalf("%s: %d bytes packed to %d", algo, len(data), len(packed))
 			}
 			// Two concatenated streams model a two-part multipart object.
-			dec, done, err := newDecompressReader(algo, "", bytes.NewReader(append(packed, packed...)), skip)
+			dec, done, err := newDecompressReader(algo, "", bytes.NewReader(append(packed, packed...)), skip, -1)
 			if err != nil {
 				t.Fatal(algo, err)
 			}

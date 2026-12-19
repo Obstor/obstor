@@ -112,7 +112,7 @@ func TestErasureDecode(t *testing.T) {
 			writers[i] = newBitrotWriter(disk, "testbucket", "object",
 				erasure.ShardFileSize(test.data), writeAlgorithm, erasure.ShardSize(), false)
 		}
-		n, err := erasure.Encode(context.Background(), bytes.NewReader(data[:]), writers, buffer, erasure.dataBlocks+1)
+		n, err := erasure.Encode(context.Background(), bytes.NewReader(data[:]), writers, buffer, nil, erasure.dataBlocks+1)
 		closeBitrotWriters(writers)
 		if err != nil {
 			setup.Remove()
@@ -245,7 +245,7 @@ func TestErasureDecodeRandomOffsetLength(t *testing.T) {
 
 	// Create a test file to read from.
 	buffer := make([]byte, blockSize, 2*blockSize)
-	n, err := erasure.Encode(context.Background(), bytes.NewReader(data), writers, buffer, erasure.dataBlocks+1)
+	n, err := erasure.Encode(context.Background(), bytes.NewReader(data), writers, buffer, nil, erasure.dataBlocks+1)
 	closeBitrotWriters(writers)
 	if err != nil {
 		t.Fatal(err)
@@ -313,7 +313,7 @@ func benchmarkErasureDecode(data, parity, dataDown, parityDown int, size int64, 
 
 	content := make([]byte, size)
 	buffer := make([]byte, blockSizeV2, 2*blockSizeV2)
-	_, err = erasure.Encode(context.Background(), bytes.NewReader(content), writers, buffer, erasure.dataBlocks+1)
+	_, err = erasure.Encode(context.Background(), bytes.NewReader(content), writers, buffer, nil, erasure.dataBlocks+1)
 	closeBitrotWriters(writers)
 	if err != nil {
 		b.Fatalf("failed to create erasure test file: %v", err)

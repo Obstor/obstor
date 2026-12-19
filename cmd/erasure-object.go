@@ -32,6 +32,7 @@ import (
 	"github.com/obstor/obstor-go/v7/pkg/tags"
 	xhttp "github.com/obstor/obstor/cmd/http"
 	"github.com/obstor/obstor/cmd/logger"
+	"github.com/obstor/obstor/pkg/bpool"
 	"github.com/obstor/obstor/pkg/bucket/lifecycle"
 	"github.com/obstor/obstor/pkg/madmin"
 	"github.com/obstor/obstor/pkg/mimedb"
@@ -658,6 +659,7 @@ func (er erasureObjects) putObject(ctx context.Context, bucket string, object st
 
 	// Fetch buffer for I/O, returns from the pool if not allocates a new one and returns.
 	var buffer []byte
+	var encodePool *bpool.BytePoolCap
 	switch size := data.Size(); {
 	case size == 0:
 		buffer = make([]byte, 1) // Allocate atleast a byte to reach EOF
@@ -667,10 +669,14 @@ func (er erasureObjects) putObject(ctx context.Context, bucket string, object st
 		} else {
 			buffer = er.bp.Get()
 			defer er.bp.Put(buffer)
+			encodePool = er.bp
 		}
 	case size >= fi.Erasure.BlockSize:
 		buffer = er.bp.Get()
 		defer er.bp.Put(buffer)
+		if size > min(int64(len(buffer)), fi.Erasure.BlockSize) {
+			encodePool = er.bp
+		}
 	case size < fi.Erasure.BlockSize:
 		// No need to allocate fully blockSizeV1 buffer if the incoming data is smaller.
 		buffer = make([]byte, size, 2*size+int64(fi.Erasure.ParityBlocks+fi.Erasure.DataBlocks-1))
@@ -703,6 +709,9 @@ func (er erasureObjects) putObject(ctx context.Context, bucket string, object st
 			inlineBuffers = make([]*bytes.Buffer, len(onlineDisks))
 		}
 	}
+	if len(inlineBuffers) > 0 {
+		encodePool = nil // In-memory shard writes are fast
+	}
 	for i, disk := range onlineDisks {
 		if disk == nil {
 			continue
@@ -717,7 +726,7 @@ func (er erasureObjects) putObject(ctx context.Context, bucket string, object st
 			shardFileSize, DefaultBitrotAlgorithm, erasure.ShardSize(), false)
 	}
 
-	n, erasureErr := erasure.Encode(ctx, data, writers, buffer, writeQuorum)
+	n, erasureErr := erasure.Encode(ctx, data, writers, buffer, encodePool, writeQuorum)
 	closeBitrotWriters(writers)
 	if erasureErr != nil {
 		return ObjectInfo{}, toObjectErr(erasureErr, obstorMetaTmpBucket, tempErasureObj)

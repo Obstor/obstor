@@ -31,6 +31,7 @@ import (
 
 	"github.com/obstor/obstor-go/v7/pkg/set"
 	"github.com/obstor/obstor/cmd/logger"
+	"github.com/obstor/obstor/pkg/bpool"
 	"github.com/obstor/obstor/pkg/mimedb"
 	"github.com/obstor/obstor/pkg/sync/errgroup"
 )
@@ -442,6 +443,7 @@ func (er erasureObjects) PutObjectPart(ctx context.Context, bucket, object, uplo
 
 	// Fetch buffer for I/O, returns from the pool if not allocates a new one and returns.
 	var buffer []byte
+	var encodePool *bpool.BytePoolCap
 	switch size := data.Size(); {
 	case size == 0:
 		buffer = make([]byte, 1) // Allocate atleast a byte to reach EOF
@@ -451,10 +453,14 @@ func (er erasureObjects) PutObjectPart(ctx context.Context, bucket, object, uplo
 		} else {
 			buffer = er.bp.Get()
 			defer er.bp.Put(buffer)
+			encodePool = er.bp
 		}
 	case size >= fi.Erasure.BlockSize:
 		buffer = er.bp.Get()
 		defer er.bp.Put(buffer)
+		if size > min(int64(len(buffer)), fi.Erasure.BlockSize) {
+			encodePool = er.bp
+		}
 	case size < fi.Erasure.BlockSize:
 		// No need to allocate fully fi.Erasure.BlockSize buffer if the incoming data is smaller.
 		buffer = make([]byte, size, 2*size+int64(fi.Erasure.ParityBlocks+fi.Erasure.DataBlocks-1))
@@ -472,7 +478,7 @@ func (er erasureObjects) PutObjectPart(ctx context.Context, bucket, object, uplo
 			erasure.ShardFileSize(data.Size()), DefaultBitrotAlgorithm, erasure.ShardSize(), false)
 	}
 
-	n, err := erasure.Encode(ctx, data, writers, buffer, writeQuorum)
+	n, err := erasure.Encode(ctx, data, writers, buffer, encodePool, writeQuorum)
 	closeBitrotWriters(writers)
 	if err != nil {
 		return pi, toObjectErr(err, bucket, object)

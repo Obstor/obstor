@@ -725,7 +725,7 @@ func NewGetObjectReader(rs *HTTPRangeSpec, oi ObjectInfo, opts ObjectOptions, cl
 				oi.Size = decLength
 			}
 			// Apply skip and limit to the decoded stream.
-			plain, done, err := newDecompressReader(oi.UserDefined[ReservedMetadataPrefix+"compression"], oi.Bucket, inputReader, decOff)
+			plain, done, err := newDecompressReader(oi.UserDefined[ReservedMetadataPrefix+"compression"], oi.Bucket, inputReader, decOff, decLength)
 			if err != nil {
 				// Run cleanup in reverse order.
 				for i := len(cFns) - 1; i >= 0; i-- {
@@ -1004,10 +1004,10 @@ func newCompressReader(algo, bucket string, r io.Reader, on int64) io.ReadCloser
 	return pr
 }
 
-// newDecompressReader skips decoded bytes and returns cleanup.
-func newDecompressReader(algo, bucket string, r io.Reader, skip int64) (io.Reader, func(), error) {
+// newDecompressReader skips decoded bytes, limits read-ahead to length, and returns cleanup.
+func newDecompressReader(algo, bucket string, r io.Reader, skip, length int64) (io.Reader, func(), error) {
 	if algo == compressionAlgorithmDedup {
-		d := &dedupReader{bucket: bucket, manifest: r, skip: skip}
+		d := &dedupReader{bucket: bucket, manifest: r, skip: skip, limit: length}
 		return d, d.Close, nil
 	}
 	if algo == compressionAlgorithmZstd {
@@ -1057,7 +1057,7 @@ func compressSelfTest() {
 		failOnErr(err)
 		failOnErr(r.Close())
 		// Skip within the decoded stream.
-		dec, done, err := newDecompressReader(algo, "", bytes.NewBuffer(b), skip)
+		dec, done, err := newDecompressReader(algo, "", bytes.NewBuffer(b), skip, -1)
 		failOnErr(err)
 		got, err := io.ReadAll(dec)
 		done()

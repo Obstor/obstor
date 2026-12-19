@@ -91,7 +91,7 @@ func TestErasureHeal(t *testing.T) {
 			writers[i] = newBitrotWriter(disk, "testbucket", "testobject",
 				erasure.ShardFileSize(test.size), test.algorithm, erasure.ShardSize(), true)
 		}
-		_, err = erasure.Encode(context.Background(), bytes.NewReader(data), writers, buffer, erasure.dataBlocks+1)
+		_, err = erasure.Encode(context.Background(), bytes.NewReader(data), writers, buffer, nil, erasure.dataBlocks+1)
 		closeBitrotWriters(writers)
 		if err != nil {
 			setup.Remove()
